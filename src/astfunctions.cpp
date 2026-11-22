@@ -163,6 +163,62 @@ std::string findStrideRoot() {
               << tried << std::endl;
   return std::string();
 }
+// Errors are optional for the const evaluators: callers that only want a
+// value pass nullptr.
+void addError(std::vector<LangError> *errors, const LangError &error) {
+  if (errors) {
+    errors->push_back(error);
+  }
+}
+
+LangError invalidTypeError(const ASTNode &node, const std::string &token) {
+  LangError error;
+  error.type = LangError::InvalidType;
+  if (node) {
+    error.lineNumber = node->getLine();
+  }
+  error.errorTokens.push_back(token);
+  return error;
+}
+
+// `Ns::Name` as written, for UndeclaredSymbol errors.
+template <typename NamedNode> std::string writtenName(NamedNode &node) {
+  std::string name;
+  for (unsigned int i = 0; i < node.getScopeLevels(); i++) {
+    name += node.getScopeAt(i) + "::";
+  }
+  return name + node.getName();
+}
+
+LangError undeclaredError(const ASTNode &node, const std::string &name) {
+  LangError error;
+  error.type = LangError::UndeclaredSymbol;
+  error.lineNumber = node->getLine();
+  error.errorTokens.push_back(name);
+  return error;
+}
+
+// Looks up the element of a constant array that `Arr[i]` refers to. Returns
+// false when the index is not a single value or Arr is not a constant array;
+// `element` may still be null when the index is out of range.
+bool constArrayElement(ArrayNode *arrayNode, ScopeStack &scope, ASTNode tree,
+                       std::vector<LangError> *errors, ASTNode &element) {
+  ListNode *indexList = arrayNode->index().get();
+  if (!indexList || indexList->size() != 1) {
+    return false;
+  }
+  int64_t index = ASTFunctions::evaluateConstInteger(
+      indexList->getChildren().at(0), scope, tree, errors);
+  auto declaration = ASTQuery::findDeclarationByName(
+      arrayNode->getName(), scope, tree, arrayNode->getNamespaceList());
+  if (!declaration || declaration->getNodeType() != AST::ArrayDeclaration) {
+    return false;
+  }
+  element = ASTQuery::getMemberFromArrayConst(
+      declaration, static_cast<int>(index), tree, scope, errors);
+  return true;
+}
+
 } // namespace
 
 std::string ASTFunctions::getDefaultStrideRoot() {
@@ -356,13 +412,11 @@ bool ASTFunctions::canonicalizeQualifier(
     return false;
   }
 
-  // Declarations named `name` in `target`: by package, or (sourceToo) by the
-  // path of the file they were loaded from (`import Control::Foc as Foc`
-  // names Control/Foc.stride, whose package is Control). Declarations already
-  // inserted into the tree have left `objects`, so the tree is searched too.
-  auto find = [&](const std::vector<std::string> &target,
-                  bool /*sourceToo*/) -> std::shared_ptr<DeclarationNode> {
-    // Canonical namespaceTree match only (no _sourcePath fallback).
+  // The declaration named `name` whose package (namespaceTree) is `target`.
+  // Declarations already inserted into the tree have left `objects`, so the
+  // tree is searched too.
+  auto find = [&](const std::vector<std::string> &target)
+      -> std::shared_ptr<DeclarationNode> {
     auto matches = [&](const ASTNode &member)
         -> std::shared_ptr<DeclarationNode> {
       if (member->getNodeType() != AST::Declaration &&
@@ -373,11 +427,7 @@ bool ASTFunctions::canonicalizeQualifier(
       if (decl->getName() != name) {
         return nullptr;
       }
-      if (namespaceTreeOf(decl) == target ||
-          false) {
-        return decl;
-      }
-      return nullptr;
+      return namespaceTreeOf(decl) == target ? decl : nullptr;
     };
     if (tree) {
       for (const auto &member : tree->getChildren()) {
@@ -416,7 +466,7 @@ bool ASTFunctions::canonicalizeQualifier(
                      : std::string(),
              joinPath(qualifier)};
   if (node->isRootQualified()) {
-    return find(qualifier, false) != nullptr;
+    return find(qualifier) != nullptr;
   }
   if (!qualifier.empty()) {
     std::map<std::string, std::string> imports;
@@ -445,7 +495,7 @@ bool ASTFunctions::canonicalizeQualifier(
       target = splitPath(alias->second);
       target.insert(target.end(), qualifier.begin() + 1, qualifier.end());
     }
-    auto decl = find(target, false);
+    auto decl = find(target);
     if (!decl) {
       return false;
     }
@@ -464,7 +514,7 @@ bool ASTFunctions::canonicalizeQualifier(
     return false;
   }
   auto package = namespaceTreeOf(context);
-  if (package.empty() || !find(package, false)) {
+  if (package.empty() || !find(package)) {
     return false;
   }
   if (node->getNodeType() != AST::Function) {
@@ -606,7 +656,6 @@ bool ASTFunctions::preprocess(ASTNode tree, ScopeStack *platformScope,
 
   StrideLibrary library;
   { // Process Imports
-
     std::vector<std::shared_ptr<ImportNode>> importList;
     for (const ASTNode &node : tree->getChildren()) {
       if (node->getNodeType() == AST::Import) {
@@ -718,6 +767,64 @@ void ASTFunctions::insertDependentTypes(
   }
 }
 
+namespace {
+using ObjectMap = std::map<std::string, std::vector<ASTNode>>;
+
+std::string frameworkOf(const ASTNode &node) {
+  ASTNode frameworkNode = node->getCompilerProperty("framework");
+  if (frameworkNode && frameworkNode->getNodeType() == AST::String) {
+    return std::static_pointer_cast<ValueNode>(frameworkNode)->getStringValue();
+  }
+  return std::string();
+}
+
+// Whether one of two declarations is qualified with `_at` (Name@Domain) and
+// the other is not.
+bool atPresenceDiffers(const ASTNode &a, const ASTNode &b) {
+  return (a->getCompilerProperty("_at") != nullptr) !=
+         (b->getCompilerProperty("_at") != nullptr);
+}
+
+// Whether a declaration found in the tree has a different `_at` than `used`:
+// one has it and the other doesn't, or their names differ (or aren't names).
+bool atDiffers(const ASTNode &existing, const ASTNode &used) {
+  ASTNode existingAt = existing->getCompilerProperty("_at");
+  ASTNode usedAt = used->getCompilerProperty("_at");
+  if (existingAt && usedAt) {
+    if (existingAt->getNodeType() == AST::String &&
+        usedAt->getNodeType() == AST::String) {
+      return std::static_pointer_cast<ValueNode>(existingAt)->getStringValue() !=
+             std::static_pointer_cast<ValueNode>(usedAt)->getStringValue();
+    }
+    return true;
+  }
+  return existingAt || usedAt;
+}
+
+// Declarations named like `node` among the objects still to insert. They are
+// taken out of `objects` so each is inserted once.
+std::vector<std::shared_ptr<DeclarationNode>>
+takeMatchingObjects(const ASTNode &node, ObjectMap &objects,
+                    const std::string &framework) {
+  std::vector<std::shared_ptr<DeclarationNode>> found;
+  for (auto &group : objects) {
+    auto matching = ASTQuery::findAllDeclarations(
+        ASTQuery::getNodeName(node), {{nullptr, group.second}}, nullptr,
+        node->getNamespaceList(), framework);
+    for (const auto &newDecl : matching) {
+      if (std::find(found.begin(), found.end(), newDecl) == found.end()) {
+        found.push_back(newDecl);
+        auto pos = std::find(group.second.begin(), group.second.end(), newDecl);
+        if (pos != group.second.end()) {
+          group.second.erase(pos);
+        }
+      }
+    }
+  }
+  return found;
+}
+} // namespace
+
 void ASTFunctions::insertRequiredObjectsForNode(
     ASTNode node, std::map<std::string, std::vector<ASTNode>> &objects,
     ASTNode tree, ScopeStack *platformScope, std::string currentFramework,
@@ -734,316 +841,182 @@ void ASTFunctions::insertRequiredObjectsForNode(
   }
   processedNodes->insert(node.get());
 
-  std::vector<std::shared_ptr<DeclarationNode>> blockList;
-  if (node->getNodeType() == AST::List) {
+  auto insertFor = [&](const ASTNode &child, const std::string &framework) {
+    insertRequiredObjectsForNode(child, objects, tree, platformScope, framework,
+                                 processedNodes);
+  };
+
+  switch (node->getNodeType()) {
+  case AST::List:
     for (const ASTNode &child : node->getChildren()) {
-      insertRequiredObjectsForNode(child, objects, tree, platformScope,
-                                   currentFramework, processedNodes);
+      insertFor(child, currentFramework);
     }
-  } else if (node->getNodeType() == AST::Stream) {
-    StreamNode *stream = static_cast<StreamNode *>(node.get());
-    insertRequiredObjectsForNode(stream->getLeft(), objects, tree,
-                                 platformScope, currentFramework,
-                                 processedNodes);
-    insertRequiredObjectsForNode(stream->getRight(), objects, tree,
-                                 platformScope, currentFramework,
-                                 processedNodes);
-  } else if (node->getNodeType() == AST::Expression) {
-    ExpressionNode *expr = static_cast<ExpressionNode *>(node.get());
+    break;
+  case AST::Stream: {
+    auto stream = std::static_pointer_cast<StreamNode>(node);
+    insertFor(stream->getLeft(), currentFramework);
+    insertFor(stream->getRight(), currentFramework);
+    break;
+  }
+  case AST::Expression: {
+    auto expr = std::static_pointer_cast<ExpressionNode>(node);
     if (expr->isUnary()) {
-      insertRequiredObjectsForNode(expr->getValue(), objects, tree,
-                                   platformScope, currentFramework,
-                                   processedNodes);
+      insertFor(expr->getValue(), currentFramework);
     } else {
-      insertRequiredObjectsForNode(expr->getLeft(), objects, tree,
-                                   platformScope, currentFramework,
-                                   processedNodes);
-      insertRequiredObjectsForNode(expr->getRight(), objects, tree,
-                                   platformScope, currentFramework,
-                                   processedNodes);
+      insertFor(expr->getLeft(), currentFramework);
+      insertFor(expr->getRight(), currentFramework);
     }
-  } else if (node->getNodeType() == AST::Function) {
+    break;
+  }
+  case AST::Property:
+    insertFor(std::static_pointer_cast<PropertyNode>(node)->getValue(),
+              currentFramework);
+    break;
+  case AST::Function:
+    insertForFunction(std::static_pointer_cast<FunctionNode>(node), objects,
+                      tree, platformScope, currentFramework, processedNodes);
+    break;
+  case AST::Declaration:
+  case AST::ArrayDeclaration:
+    insertForDeclaration(std::static_pointer_cast<DeclarationNode>(node),
+                         objects, tree, platformScope, currentFramework,
+                         processedNodes);
+    break;
+  case AST::Entity:
+  case AST::Array: {
     canonicalizeQualifier(node, currentContext(), tree, objects);
-    FunctionNode *func = static_cast<FunctionNode *>(node.get());
-    ScopeStack localScope;
-    ScopeStack *effectiveScope = platformScope ? platformScope : &localScope;
-    for (auto it = objects.begin(); it != objects.end(); it++) {
-      // for now, insert all declarations from all frameworks.
-      // FIXME check outer domain and framework to only import needed modules
-      effectiveScope->push_back({nullptr, it->second});
-
-      std::vector<std::shared_ptr<DeclarationNode>> alldecls =
-          ASTQuery::findAllDeclarations(ASTQuery::getNodeName(node), *effectiveScope,
-                                        nullptr, func->getNamespaceList(),
-                                        currentFramework);
-      effectiveScope->pop_back();
-
-      for (const auto &decl : alldecls) {
-        if (std::find(blockList.begin(), blockList.end(), decl) ==
-            blockList.end()) {
-          // TODO we should filter here to only bring in the ones that are
-          // needed according to the required types.
-          blockList.push_back(decl);
-        }
-      }
-    }
-    // Look for declarations of blocks present in function properties
-    for (const auto &property : func->getProperties()) {
-      insertRequiredObjectsForNode(property->getValue(), objects, tree,
-                                   platformScope, currentFramework,
-                                   processedNodes);
-    }
-    for (const std::shared_ptr<DeclarationNode> &usedDecl : blockList) {
-      // Add declarations to tree if not there
-      auto usedBlockFramework = usedDecl->getCompilerProperty("framework");
-      std::string fw;
-
-      if (usedBlockFramework &&
-          usedBlockFramework->getNodeType() == AST::String) {
-        fw = std::static_pointer_cast<ValueNode>(usedBlockFramework)
-                 ->getStringValue();
-      }
-
-      // Declarations don't have a namespace, but they can be imported into one
-      // This is written into the namespaceTree property
-      auto namespaceTreeNode = usedDecl->getCompilerProperty("namespaceTree");
-      std::vector<std::string> namespaceTree;
-      if (namespaceTreeNode) {
-        for (const auto &node : namespaceTreeNode->getChildren()) {
-          namespaceTree.push_back(
-              std::static_pointer_cast<ValueNode>(node)->getStringValue());
-        }
-      }
-      if (namespaceTree.size() > 0 && namespaceTree.at(0) == fw) {
-        namespaceTree.erase(namespaceTree.begin());
-      }
-
-      if (auto decl = ASTQuery::findDeclarationByName(
-              ASTQuery::getNodeName(usedDecl), ScopeStack(), tree, namespaceTree, fw)) {
-        auto atProp = decl->getCompilerProperty("_at");
-        auto usedDeclAtProp = usedDecl->getCompilerProperty("_at");
-        if (atProp && usedDeclAtProp) {
-          if (atProp->getNodeType() == AST::String &&
-              usedDeclAtProp->getNodeType() == AST::String) {
-            if (std::static_pointer_cast<ValueNode>(atProp)->getStringValue() !=
-                std::static_pointer_cast<ValueNode>(usedDeclAtProp)
-                    ->getStringValue()) {
-              tree->addChild(usedDecl);
-            }
-            // Don't add if _at matches
-          } else {
-            tree->addChild(usedDecl);
-          }
-        } else if (atProp || usedDeclAtProp) {
-          tree->addChild(usedDecl);
-        }
-      } else {
-        tree->addChild(usedDecl);
-      }
-      insertRequiredObjectsForNode(usedDecl, objects, tree, platformScope, fw,
-                                   processedNodes);
-    }
-  } else if (node->getNodeType() == AST::Declaration ||
-             node->getNodeType() == AST::ArrayDeclaration) {
-    std::shared_ptr<DeclarationNode> declaration =
-        std::static_pointer_cast<DeclarationNode>(node);
-    // Names in a library declaration's body resolve against its own file's
-    // imports and package.
-    ContextGuard context(declaration);
-
-    for (const auto &property : declaration->getProperties()) {
-      insertRequiredObjectsForNode(property->getValue(), objects, tree,
-                                   platformScope, currentFramework,
-                                   processedNodes);
-    }
-    //    vector<ASTNode> namespaceObjects;
-    if (declaration->getScopeLevels() > 0) {
-      //      namespaceObjects = objects[declaration->getScopeAt(
-      //          0)]; // TODO need to implement for namespaces that are more
-      //          than one
-      // level deep...
-    }
-    //    auto typeDecl = CodeValidator::findTypeDeclarationByName(
-    //        declaration->getEntityType(), {}, tree);
-    //    if (!typeDecl) {
-
-    auto frameworkNode = node->getCompilerProperty("framework");
-    std::string framework;
-    if (frameworkNode && frameworkNode->getNodeType() == AST::String) {
-      framework =
-          std::static_pointer_cast<ValueNode>(frameworkNode)->getStringValue();
-    }
-    for (auto it = objects.begin(); it != objects.end(); it++) {
-      auto existingTypeDecl = ASTQuery::findTypeDeclarationByName(
-          declaration->getEntityType(), {}, tree, {it->first}, framework);
-      //      for (auto objectTree : it->second) {
-      // FIXME get namespaces for declaration, not objects to insert
-      {
-        bool allocated = false;
-        if (!platformScope) {
-          allocated = true;
-          platformScope = new ScopeStack();
-        }
-        platformScope->push_back({nullptr, it->second});
-        auto typeDecl = ASTQuery::findTypeDeclarationByName(
-            declaration->getEntityType(), *platformScope, nullptr, {},
-            framework);
-        if (!typeDecl) { // try root namespace
-          typeDecl = ASTQuery::findTypeDeclarationByName(
-              declaration->getEntityType(), *platformScope, nullptr, {});
-        }
-        platformScope->pop_back();
-        if (typeDecl && !existingTypeDecl) {
-          tree->addChild(typeDecl);
-          // FIXME instead of removing we must make sure that objects are not
-          // inserted in tree if already there
-          //        auto position =
-          //            std::find(it->second.begin(), it->second.end(),
-          //            typeDecl);
-          //        if (position != it->second.end()) {
-          //          it->second.erase(position);
-          //        }
-          insertRequiredObjectsForNode(typeDecl, objects, tree, platformScope,
-                                       "", processedNodes);
-          insertDependentTypes(typeDecl, objects, tree);
-        }
-        if (allocated) {
-          delete platformScope;
-          platformScope = nullptr;
-        }
-      }
-      //      }
-    }
-    if (declaration /*&& !ASTQuery::findDeclaration(
-                  QString::fromStdString(name->getName()), {},
-                  tree, name->getNamespaceList())*/) {
-      //                declaration->setRootScope(it->first);
-      if (std::find(blockList.begin(), blockList.end(), declaration) ==
-          blockList.end()) {
-        blockList.push_back(declaration);
-        // Insert needed objects for things in module properties
-        for (std::shared_ptr<PropertyNode> property :
-             declaration->getProperties()) {
-          if (property->getName() == "constraints") {
-            continue;
-            // Constraints play by their own rules.
-          }
-          insertRequiredObjectsForNode(property->getValue(), objects, tree,
-                                       platformScope, framework,
-                                       processedNodes);
-        }
-        // Process index for array declarations
-        if (node->getNodeType() == AST::ArrayDeclaration) {
-          insertRequiredObjectsForNode(declaration->getArrayIndex()->index(),
-                                       objects, tree, platformScope, framework,
-                                       processedNodes);
-        }
-      }
-    }
-    //  }
-    //    }
-  } else if (node->getNodeType() == AST::Entity) {
-    //    QList<std::shared_ptr<DeclarationNode>> blockList;
-    canonicalizeQualifier(node, currentContext(), tree, objects);
-    EntityNode *name = static_cast<EntityNode *>(node.get());
-
+    // Only entities are checked for `_at`: arrays never have one (the parser
+    // rejects both Name@Domain[n] and Arr[i]@Domain), so an array reference
+    // must not be turned away by a same-named declaration that has one.
+    const bool checkAt = node->getNodeType() == AST::Entity;
     auto declaration = ASTQuery::findDeclarationByName(
-        ASTQuery::getNodeName(node), {}, tree, name->getNamespaceList(), currentFramework);
-    if (declaration &&
-        (declaration->getCompilerProperty("_at") != nullptr) !=
-            (node->getCompilerProperty("_at") != nullptr)) {
+        ASTQuery::getNodeName(node), {}, tree, node->getNamespaceList(),
+        currentFramework);
+    if (declaration && checkAt && atPresenceDiffers(declaration, node)) {
       declaration = nullptr;
     }
-
-    if (!declaration) {
-      for (auto it = objects.begin(); it != objects.end(); it++) {
-        auto newDeclarations = ASTQuery::findAllDeclarations(
-            ASTQuery::getNodeName(node), {{nullptr, it->second}}, nullptr,
-            name->getNamespaceList(), currentFramework);
-
-        for (const auto &newDecl : newDeclarations) {
-          if (std::find(blockList.begin(), blockList.end(), newDecl) ==
-              blockList.end()) {
-            blockList.push_back(newDecl);
-            auto existingPos =
-                std::find(it->second.begin(), it->second.end(), newDecl);
-            if (existingPos != it->second.end()) {
-              it->second.erase(existingPos);
-            }
-          }
-        }
+    if (declaration) {
+      break;
+    }
+    for (const auto &usedEntity :
+         takeMatchingObjects(node, objects, currentFramework)) {
+      const std::string framework = frameworkOf(usedEntity);
+      // A declaration's package is its namespaceTree (getNamespaceList() is
+      // a reference's qualifier, empty on declarations): with it a root
+      // `Gain` is not mistaken for an already inserted `Pkg::Gain`.
+      auto existing = ASTQuery::findDeclarationByName(
+          ASTQuery::getNodeName(usedEntity), {}, tree,
+          declaredNamespace(usedEntity, framework), framework);
+      if (existing && checkAt && atPresenceDiffers(existing, usedEntity)) {
+        existing = nullptr;
       }
-      for (const auto &usedEntity : blockList) {
-        auto frameworkNode = usedEntity->getCompilerProperty("framework");
-        std::string framework;
-        if (frameworkNode && frameworkNode->getNodeType() == AST::String) {
-          framework = std::static_pointer_cast<ValueNode>(frameworkNode)
-                          ->getStringValue();
-        }
-        // A declaration's package is its namespaceTree (getNamespaceList() is
-        // a reference's qualifier, empty on declarations): with it a root
-        // `Gain` is not mistaken for an already inserted `Pkg::Gain`.
-        auto namespaceList = declaredNamespace(usedEntity, framework);
-        auto existingDeclaration = ASTQuery::findDeclarationByName(
-            ASTQuery::getNodeName(usedEntity), {}, tree, namespaceList, framework);
-        if (existingDeclaration &&
-            (existingDeclaration->getCompilerProperty("_at") != nullptr) !=
-                (usedEntity->getCompilerProperty("_at") != nullptr)) {
-          existingDeclaration = nullptr;
-        }
-        if (!existingDeclaration) {
-          tree->addChild(usedEntity);
-        }
-        insertRequiredObjectsForNode(usedEntity, objects, tree, platformScope,
-                                     "", processedNodes);
+      if (!existing) {
+        tree->addChild(usedEntity);
+      }
+      insertFor(usedEntity, "");
+    }
+    break;
+  }
+  default:
+    break;
+  }
+}
+
+void ASTFunctions::insertForFunction(
+    std::shared_ptr<FunctionNode> func,
+    std::map<std::string, std::vector<ASTNode>> &objects, ASTNode tree,
+    ScopeStack *platformScope, std::string currentFramework,
+    std::set<const void *> *processedNodes) {
+  canonicalizeQualifier(func, currentContext(), tree, objects);
+  ScopeStack localScope;
+  ScopeStack *effectiveScope = platformScope ? platformScope : &localScope;
+  std::vector<std::shared_ptr<DeclarationNode>> usedDecls;
+  for (const auto &group : objects) {
+    // for now, insert all declarations from all frameworks.
+    // FIXME check outer domain and framework to only import needed modules
+    effectiveScope->push_back({nullptr, group.second});
+    auto alldecls = ASTQuery::findAllDeclarations(
+        ASTQuery::getNodeName(func), *effectiveScope, nullptr,
+        func->getNamespaceList(), currentFramework);
+    effectiveScope->pop_back();
+    for (const auto &decl : alldecls) {
+      // TODO we should filter here to only bring in the ones that are
+      // needed according to the required types.
+      if (std::find(usedDecls.begin(), usedDecls.end(), decl) ==
+          usedDecls.end()) {
+        usedDecls.push_back(decl);
       }
     }
-  } else if (node->getNodeType() == AST::Array) {
-    std::vector<std::shared_ptr<DeclarationNode>> blockList;
-    canonicalizeQualifier(node, currentContext(), tree, objects);
-    auto arrayNode = std::static_pointer_cast<ArrayNode>(node);
-    auto declaration = ASTQuery::findDeclarationByName(
-        ASTQuery::getNodeName(node), {}, tree, arrayNode->getNamespaceList(),
-        currentFramework);
-    if (!declaration) {
-      for (auto it = objects.begin(); it != objects.end(); it++) {
-        auto newDeclarations = ASTQuery::findAllDeclarations(
-            ASTQuery::getNodeName(node), {{nullptr, it->second}}, nullptr,
-            arrayNode->getNamespaceList(), currentFramework);
-        for (const auto &newDecl : newDeclarations) {
-          if (std::find(blockList.begin(), blockList.end(), newDecl) ==
-              blockList.end()) {
-            blockList.push_back(newDecl);
-            auto existingPos =
-                std::find(it->second.begin(), it->second.end(), newDecl);
-            if (existingPos != it->second.end()) {
-              it->second.erase(existingPos);
-            }
-          }
-        }
-      }
-      for (const auto &usedEntity : blockList) {
-        auto frameworkNode = usedEntity->getCompilerProperty("framework");
-        std::string framework;
-        if (frameworkNode && frameworkNode->getNodeType() == AST::String) {
-          framework = std::static_pointer_cast<ValueNode>(frameworkNode)
-                          ->getStringValue();
-        }
-        auto existingDeclaration = ASTQuery::findDeclarationByName(
-            ASTQuery::getNodeName(usedEntity), {}, tree,
-            declaredNamespace(usedEntity, framework), framework);
-        if (!existingDeclaration) {
-          tree->addChild(usedEntity);
-        }
-        insertRequiredObjectsForNode(usedEntity, objects, tree, platformScope,
-                                     "", processedNodes);
-      }
+  }
+  // Declarations of blocks used in the call's properties
+  for (const auto &property : func->getProperties()) {
+    insertRequiredObjectsForNode(property->getValue(), objects, tree,
+                                 platformScope, currentFramework,
+                                 processedNodes);
+  }
+  for (const auto &usedDecl : usedDecls) {
+    // Declarations don't have a namespace, but they can be imported into one.
+    // This is written into the namespaceTree property.
+    const std::string framework = frameworkOf(usedDecl);
+    auto existing = ASTQuery::findDeclarationByName(
+        ASTQuery::getNodeName(usedDecl), ScopeStack(), tree,
+        declaredNamespace(usedDecl, framework), framework);
+    if (!existing || atDiffers(existing, usedDecl)) {
+      tree->addChild(usedDecl);
     }
-  } else if (node->getNodeType() == AST::Property) {
-    std::shared_ptr<PropertyNode> prop =
-        std::static_pointer_cast<PropertyNode>(node);
-    insertRequiredObjectsForNode(prop->getValue(), objects, tree, platformScope,
-                                 currentFramework, processedNodes);
+    insertRequiredObjectsForNode(usedDecl, objects, tree, platformScope,
+                                 framework, processedNodes);
+  }
+}
+
+void ASTFunctions::insertForDeclaration(
+    std::shared_ptr<DeclarationNode> declaration,
+    std::map<std::string, std::vector<ASTNode>> &objects, ASTNode tree,
+    ScopeStack *platformScope, std::string currentFramework,
+    std::set<const void *> *processedNodes) {
+  // Names in a library declaration's body resolve against its own file's
+  // imports and package.
+  ContextGuard context(declaration);
+
+  // Every property is walked, `constraints` included: a constraint may call
+  // library functions, which must be inserted too.
+  for (const auto &property : declaration->getProperties()) {
+    insertRequiredObjectsForNode(property->getValue(), objects, tree,
+                                 platformScope, currentFramework,
+                                 processedNodes);
+  }
+
+  // Insert the declaration's type when the tree doesn't have it yet
+  const std::string framework = frameworkOf(declaration);
+  const std::string typeName = declaration->getEntityType();
+  for (auto &group : objects) {
+    // FIXME get namespaces for declaration, not objects to insert
+    auto existingTypeDecl = ASTQuery::findTypeDeclarationByName(
+        typeName, {}, tree, {group.first}, framework);
+    ScopeStack localScope;
+    ScopeStack *scope = platformScope ? platformScope : &localScope;
+    scope->push_back({nullptr, group.second});
+    auto typeDecl = ASTQuery::findTypeDeclarationByName(typeName, *scope,
+                                                        nullptr, {}, framework);
+    if (!typeDecl) { // try root namespace
+      typeDecl =
+          ASTQuery::findTypeDeclarationByName(typeName, *scope, nullptr, {});
+    }
+    scope->pop_back();
+    if (typeDecl && !existingTypeDecl) {
+      tree->addChild(typeDecl);
+      // FIXME instead of removing we must make sure that objects are not
+      // inserted in tree if already there
+      insertRequiredObjectsForNode(typeDecl, objects, tree, scope, "",
+                                   processedNodes);
+      insertDependentTypes(typeDecl, objects, tree);
+    }
+  }
+
+  if (declaration->getNodeType() == AST::ArrayDeclaration) {
+    insertRequiredObjectsForNode(declaration->getArrayIndex()->index(), objects,
+                                 tree, platformScope, framework,
+                                 processedNodes);
   }
 }
 
@@ -1089,144 +1062,126 @@ ASTFunctions::getPortEntityDefault(DeclarationNode *portDecl,
   return nullptr;
 }
 
+namespace {
+bool hasProperty(const std::vector<std::shared_ptr<PropertyNode>> &properties,
+                 const std::string &name) {
+  for (const auto &property : properties) {
+    if (property->getName() == name) {
+      return true;
+    }
+  }
+  return false;
+}
+} // namespace
+
 void ASTFunctions::fillDefaultPropertiesForNode(
     ASTNode node, std::vector<ASTNode> scopeNodes) {
   if (!node) {
     return;
   }
-  if (node->getNodeType() == AST::Declaration ||
-      node->getNodeType() == AST::ArrayDeclaration) {
-    std::shared_ptr<DeclarationNode> destBlock =
-        std::static_pointer_cast<DeclarationNode>(node);
-    std::vector<std::shared_ptr<PropertyNode>> blockProperties =
-        destBlock->getProperties();
-    auto frameworkNode = node->getCompilerProperty("framework");
-    std::string frameworkName;
-    if (frameworkNode && frameworkNode->getNodeType() == AST::String) {
-      frameworkName =
-          std::static_pointer_cast<ValueNode>(frameworkNode)->getStringValue();
+  switch (node->getNodeType()) {
+  case AST::Declaration:
+  case AST::ArrayDeclaration:
+    fillDeclarationDefaults(std::static_pointer_cast<DeclarationNode>(node),
+                            scopeNodes);
+    break;
+  case AST::Function:
+    fillFunctionDefaults(std::static_pointer_cast<FunctionNode>(node),
+                         scopeNodes);
+    break;
+  case AST::List:
+  case AST::Expression:
+  case AST::Stream:
+    for (const ASTNode &child : node->getChildren()) {
+      fillDefaultPropertiesForNode(child, scopeNodes);
     }
-    auto typeProperties = ASTQuery::getPortsForType(
-        destBlock->getEntityType(), {{nullptr, scopeNodes}}, nullptr,
-        destBlock->getNamespaceList(), frameworkName);
-    if (typeProperties.size() == 0) {
-      LOG_ERROR()
-          << "ERROR: fillDefaultPropertiesForNode() No type definition for "
-          << destBlock->getEntityType() << std::endl;
-      return;
-    }
-    for (const auto &property : blockProperties) {
-      fillDefaultPropertiesForNode(property->getValue(), scopeNodes);
-    }
+    break;
+  default:
+    break;
+  }
+}
 
-    for (const ASTNode &propertyListMember : typeProperties) {
-      assert(propertyListMember->getNodeType() == AST::Declaration);
-      DeclarationNode *portDescription =
-          static_cast<DeclarationNode *>(propertyListMember.get());
-      ASTNode propName = portDescription->getPropertyValue("name");
-      assert(propName->getNodeType() == AST::String);
-      std::string propertyName =
-          static_cast<ValueNode *>(propName.get())->getStringValue();
-      bool propertySet = false;
-      for (const auto &blockProperty : blockProperties) {
-        if (blockProperty->getName() == propertyName) {
-          propertySet = true;
-          break;
-        }
-      }
-
-      if (!propertySet) {
-        ASTNode defaultValueNode = portDescription->getPropertyValue("default");
-        if (defaultValueNode) {
-          std::shared_ptr<PropertyNode> newProperty =
-              std::make_shared<PropertyNode>(
-                  propertyName, defaultValueNode->deepCopy(),
-                  portDescription->getFilename().data(),
-                  portDescription->getLine());
-          // Not written in the source, so allowed for read only properties
-          newProperty->setCompilerProperty(
-              "defaultFilled",
-              std::make_shared<ValueNode>(true, __FILE__, __LINE__));
-          destBlock->addProperty(newProperty);
-        }
-      }
+void ASTFunctions::fillDeclarationDefaults(
+    std::shared_ptr<DeclarationNode> destBlock,
+    const std::vector<ASTNode> &scopeNodes) {
+  std::vector<std::shared_ptr<PropertyNode>> blockProperties =
+      destBlock->getProperties();
+  auto typeProperties = ASTQuery::getPortsForType(
+      destBlock->getEntityType(), {{nullptr, scopeNodes}}, nullptr,
+      destBlock->getNamespaceList(), frameworkOf(destBlock));
+  if (typeProperties.empty()) {
+    LOG_ERROR() << "ERROR: fillDefaultPropertiesForNode() No type definition for "
+                << destBlock->getEntityType() << std::endl;
+    return;
+  }
+  for (const auto &property : blockProperties) {
+    fillDefaultPropertiesForNode(property->getValue(), scopeNodes);
+  }
+  for (const ASTNode &propertyListMember : typeProperties) {
+    assert(propertyListMember->getNodeType() == AST::Declaration);
+    auto portDescription =
+        std::static_pointer_cast<DeclarationNode>(propertyListMember);
+    ASTNode propName = portDescription->getPropertyValue("name");
+    assert(propName->getNodeType() == AST::String);
+    std::string propertyName =
+        std::static_pointer_cast<ValueNode>(propName)->getStringValue();
+    ASTNode defaultValueNode = portDescription->getPropertyValue("default");
+    if (hasProperty(blockProperties, propertyName) || !defaultValueNode) {
+      continue;
     }
-  } else if (node->getNodeType() == AST::Function) {
-    std::shared_ptr<FunctionNode> destFunc =
-        std::static_pointer_cast<FunctionNode>(node);
-    std::vector<std::shared_ptr<PropertyNode>> blockProperties =
-        destFunc->getProperties();
-    std::shared_ptr<DeclarationNode> functionModule =
-        ASTQuery::findDeclarationByName(destFunc->getName(),
-                                        {{nullptr, scopeNodes}}, nullptr,
-                                        destFunc->getNamespaceList());
-    if (functionModule) {
-      if (functionModule->getEntityType() == "module" ||
-          functionModule->getEntityType() == "reaction" ||
-          functionModule->getEntityType() == "loop") {
-        // TODO use isCodeGenerator
-        // if (ASTQuery::isCodeGenerator(functionModule, {{nullptr,
-        // scopeNodes}}, tree)) {
-        if (!functionModule->getPropertyValue("ports")) {
-          LOG_ERROR()
-              << "ERROR: fillDefaultProperties() No ports definition for "
-              << destFunc->getName() << std::endl;
-          return;
-        }
-        std::vector<ASTNode> typeProperties =
-            functionModule->getPropertyValue("ports")->getChildren();
-        for (const auto &property : blockProperties) {
-          fillDefaultPropertiesForNode(property->getValue(), scopeNodes);
-        }
+    auto newProperty = std::make_shared<PropertyNode>(
+        propertyName, defaultValueNode->deepCopy(),
+        portDescription->getFilename().data(), portDescription->getLine());
+    // Not written in the source, so allowed for read only properties
+    newProperty->setCompilerProperty(
+        "defaultFilled", std::make_shared<ValueNode>(true, __FILE__, __LINE__));
+    destBlock->addProperty(newProperty);
+  }
+}
 
-        for (const ASTNode &propertyListMember : typeProperties) {
-          assert(propertyListMember->getNodeType() == AST::Declaration);
-          DeclarationNode *propertyDecl =
-              static_cast<DeclarationNode *>(propertyListMember.get());
-
-          if (propertyDecl->getEntityType().substr(0, 8) == "property") {
-            auto propertyNameValue = propertyDecl->getPropertyValue("name");
-            if (propertyNameValue &&
-                propertyNameValue->getNodeType() == AST::String) {
-              bool propertySet = false;
-              std::string propertyName =
-                  std::static_pointer_cast<ValueNode>(propertyNameValue)
-                      ->getStringValue();
-              for (const auto &blockProperty : blockProperties) {
-                if (blockProperty->getName() == propertyName) {
-                  propertySet = true;
-                  break;
-                }
-              }
-              if (!propertySet) {
-                ASTNode defaultValueNode =
-                    getPortEntityDefault(propertyDecl, functionModule);
-                if (defaultValueNode) {
-                  std::shared_ptr<PropertyNode> newProperty =
-                      std::make_shared<PropertyNode>(
-                          propertyName, defaultValueNode,
-                          propertyDecl->getFilename().data(),
-                          propertyDecl->getLine());
-                  destFunc->addProperty(newProperty);
-                }
-              }
-            }
-          }
-        }
-
-      } else if (functionModule->getEntityType() == "platformModule") {
-        // Is there anything to do here for platform modules?
-      }
+void ASTFunctions::fillFunctionDefaults(std::shared_ptr<FunctionNode> destFunc,
+                                        const std::vector<ASTNode> &scopeNodes) {
+  std::shared_ptr<DeclarationNode> functionModule =
+      ASTQuery::findDeclarationByName(destFunc->getName(),
+                                      {{nullptr, scopeNodes}}, nullptr,
+                                      destFunc->getNamespaceList());
+  // Platform modules have no defaults to fill
+  // TODO use isCodeGenerator
+  if (!functionModule || (functionModule->getEntityType() != "module" &&
+                          functionModule->getEntityType() != "reaction" &&
+                          functionModule->getEntityType() != "loop")) {
+    return;
+  }
+  if (!functionModule->getPropertyValue("ports")) {
+    LOG_ERROR() << "ERROR: fillDefaultProperties() No ports definition for "
+                << destFunc->getName() << std::endl;
+    return;
+  }
+  std::vector<std::shared_ptr<PropertyNode>> blockProperties =
+      destFunc->getProperties();
+  for (const auto &property : blockProperties) {
+    fillDefaultPropertiesForNode(property->getValue(), scopeNodes);
+  }
+  for (const ASTNode &propertyListMember :
+       functionModule->getPropertyValue("ports")->getChildren()) {
+    assert(propertyListMember->getNodeType() == AST::Declaration);
+    DeclarationNode *propertyDecl =
+        static_cast<DeclarationNode *>(propertyListMember.get());
+    auto propertyNameValue = propertyDecl->getPropertyValue("name");
+    if (propertyDecl->getEntityType().substr(0, 8) != "property" ||
+        !propertyNameValue || propertyNameValue->getNodeType() != AST::String) {
+      continue;
     }
-  } else if (node->getNodeType() == AST::List ||
-             node->getNodeType() == AST::Expression) {
-    for (const ASTNode &listElement : node->getChildren()) {
-      ASTFunctions::fillDefaultPropertiesForNode(listElement, scopeNodes);
+    std::string propertyName =
+        std::static_pointer_cast<ValueNode>(propertyNameValue)->getStringValue();
+    if (hasProperty(blockProperties, propertyName)) {
+      continue;
     }
-  } else if (node->getNodeType() == AST::Stream) {
-    StreamNode *stream = static_cast<StreamNode *>(node.get());
-    for (const ASTNode &streamElement : stream->getChildren()) {
-      ASTFunctions::fillDefaultPropertiesForNode(streamElement, scopeNodes);
+    if (ASTNode defaultValueNode =
+            getPortEntityDefault(propertyDecl, functionModule)) {
+      destFunc->addProperty(std::make_shared<PropertyNode>(
+          propertyName, defaultValueNode, propertyDecl->getFilename().data(),
+          propertyDecl->getLine()));
     }
   }
 }
@@ -1285,263 +1240,247 @@ resolveStreamArray(std::shared_ptr<StreamNode> stream,
   return newStreamList;
 }
 
+namespace {
+// Replaces each `streams` entry of a code generator array with one copy per
+// element of the array.
+void expandStreamArray(const std::shared_ptr<DeclarationNode> &decl,
+                       const std::shared_ptr<PropertyNode> &property) {
+  // FIXME verify that decl inherits from _CodeGenerator
+  size_t arraySize = 0;
+  for (const ASTNode &expr :
+       decl->getArrayIndex()->getChildren()[0]->getChildren()) {
+    if (expr->getNodeType() == AST::Int) {
+      arraySize = std::static_pointer_cast<ValueNode>(expr)->getIntValue();
+    }
+  }
+  auto value = property->getValue();
+  if (value->getNodeType() == AST::Stream) {
+    return; // A single stream is left as written (not expanded per element).
+  }
+  if (value->getNodeType() != AST::List) {
+    LOG_ERROR() << "unexpected node type when processing stream node: "
+                << AST::toText(value) << std::endl;
+    return;
+  }
+  auto newStreams = std::make_shared<ListNode>(__FILE__, __LINE__);
+  for (const auto &streamNode : value->getChildren()) {
+    if (streamNode->getNodeType() == AST::Stream) {
+      auto stream = std::static_pointer_cast<StreamNode>(streamNode);
+      for (size_t i = 0; i < arraySize; i++) {
+        newStreams->addChild(resolveStreamArray(stream, decl, i));
+      }
+    } else if (streamNode->getNodeType() == AST::List) {
+      // Already expanded by an earlier pass: keep it.
+      newStreams->addChild(streamNode);
+    } else {
+      LOG_ERROR() << "unexpected node type when processing stream node: "
+                  << AST::toText(streamNode) << std::endl;
+      newStreams->addChild(streamNode);
+    }
+  }
+  property->replaceValue(newStreams);
+}
+
+// A rate written as an expression or member access becomes its value, which
+// remembers where it came from.
+void foldRate(const std::shared_ptr<PropertyNode> &property,
+              ScopeStack &scope, ASTNode tree) {
+  ASTNode value = property->getValue();
+  if (property->getName() != "rate" || !value ||
+      (value->getNodeType() != AST::Expression &&
+       value->getNodeType() != AST::MemberAccess)) {
+    return;
+  }
+  std::vector<LangError> rateErrors;
+  double rateVal = ASTFunctions::evaluateConstReal(value, scope, tree,
+                                                   &rateErrors);
+  if (rateErrors.empty()) {
+    auto rateNode = std::make_shared<ValueNode>(
+        rateVal, value->getFilename().c_str(), value->getLine());
+    rateNode->setCompilerProperty("resolvedFrom", value);
+    property->replaceValue(rateNode);
+  }
+}
+} // namespace
+
+std::shared_ptr<ValueNode> ASTFunctions::reduceIfExpression(const ASTNode &node,
+                                                            ScopeStack &scope,
+                                                            ASTNode tree) {
+  if (!node || node->getNodeType() != AST::Expression) {
+    return nullptr;
+  }
+  return reduceConstExpression(std::static_pointer_cast<ExpressionNode>(node),
+                               scope, tree);
+}
+
 void ASTFunctions::resolveConstantsInNode(ASTNode node, ScopeStack scope,
                                           ASTNode tree) {
   if (!node) {
     return;
   }
-  if (node->getNodeType() == AST::Stream) {
-    std::shared_ptr<StreamNode> stream =
-        std::static_pointer_cast<StreamNode>(node);
+  switch (node->getNodeType()) {
+  case AST::Stream: {
+    auto stream = std::static_pointer_cast<StreamNode>(node);
     resolveConstantsInNode(stream->getLeft(), scope, tree);
-    if (stream->getLeft()->getNodeType() == AST::Expression) {
-      std::shared_ptr<ExpressionNode> expr =
-          std::static_pointer_cast<ExpressionNode>(stream->getLeft());
-      std::shared_ptr<ValueNode> newValue =
-          reduceConstExpression(expr, scope, tree);
-      if (newValue) {
-        stream->setLeft(newValue);
-      }
-    } else if (stream->getLeft()->getNodeType() == AST::Entity ||
-               stream->getLeft()->getNodeType() == AST::Array) {
-      std::shared_ptr<ValueNode> newValue =
-          ASTFunctions::resolveConstant(stream->getLeft(), scope, tree);
-      if (newValue) {
-        stream->setLeft(newValue);
-      }
-    } else if (stream->getLeft()->getNodeType() == AST::MemberAccess) {
-      std::shared_ptr<MemberAccessNode> propertyNode =
-          std::static_pointer_cast<MemberAccessNode>(stream->getLeft());
-      std::shared_ptr<DeclarationNode> entityDecl =
-          ASTQuery::findDeclarationByName(propertyNode->getEntity(), scope,
-                                          tree);
-      // Private properties stay member accesses, so that later passes
-      // report them instead of reading the declaration's value
-      if (entityDecl &&
-          ASTQuery::isPublicProperty(entityDecl,
-                                     propertyNode->getPropertyName(), scope,
-                                     tree)) {
-        ASTNode property =
-            entityDecl->getPropertyValue(propertyNode->getPropertyName());
-        if (!property) {
-          auto propDecl = ASTQuery::findPropertyDeclaration(
-              entityDecl, propertyNode->getPropertyName(), scope, tree);
-          if (propDecl) {
-            property = propDecl->getPropertyValue("default");
-          }
-        }
-        if (property) { // First replace if pointing to a name
-          if (property->getNodeType() == AST::Entity ||
-              property->getNodeType() == AST::Array) {
-            stream->setLeft(property);
-          }
-          std::shared_ptr<ValueNode> newValue =
-              ASTFunctions::resolveConstant(stream->getLeft(), scope, tree);
-          if (newValue) {
-            stream->setLeft(newValue);
-          }
-        }
-      }
+    if (auto newValue = resolveStreamSource(stream->getLeft(), scope, tree)) {
+      stream->setLeft(newValue);
     }
     resolveConstantsInNode(stream->getRight(), scope, tree);
-  } else if (node->getNodeType() == AST::Function) {
-    std::shared_ptr<FunctionNode> func =
-        std::static_pointer_cast<FunctionNode>(node);
-    std::vector<std::shared_ptr<PropertyNode>> properties =
-        func->getProperties();
-    for (auto property : properties) {
+    break;
+  }
+  case AST::Function:
+    for (const auto &property :
+         std::static_pointer_cast<FunctionNode>(node)->getProperties()) {
       resolveConstantsInNode(property->getValue(), scope, tree);
-      std::shared_ptr<ValueNode> newValue =
-          ASTFunctions::resolveConstant(property->getValue(), scope, tree);
-      if (newValue) {
+      if (auto newValue = resolveConstant(property->getValue(), scope, tree)) {
         property->replaceValue(newValue);
       }
     }
-  } else if (node->getNodeType() == AST::Declaration ||
-             node->getNodeType() == AST::ArrayDeclaration) {
-    std::shared_ptr<DeclarationNode> decl =
-        std::static_pointer_cast<DeclarationNode>(node);
-    // A typeClass lists names: a group of constants is an enumeration whose
-    // members must keep their names, not turn into their values.
-    if (decl->getEntityType() == "typeClass") {
-      return;
-    }
-    std::vector<std::shared_ptr<PropertyNode>> properties =
-        decl->getProperties();
-    std::shared_ptr<ListNode> internalBlocks =
-        std::static_pointer_cast<ListNode>(decl->getPropertyValue("entities"));
-    // TODO namespaces
-    if (ASTQuery::isCodeGenerator(
-            ASTQuery::findDeclarationByName(decl->getName(), scope, tree, {}),
-            scope, tree) &&
-        internalBlocks) {
-      if (internalBlocks->getNodeType() == AST::List) {
-        auto blocks = internalBlocks->getChildren();
-        scope.push_back({node, blocks});
-      }
-    }
-    // FIXME This is a hack to protect constants that are context dependent.
-    // Should the language mark this?
-    //    if (decl->getEntityType() != "type") {
-
-    auto frameworkNode = node->getCompilerProperty("framework");
-    std::string frameworkName;
-    if (frameworkNode) {
-      frameworkName =
-          std::static_pointer_cast<ValueNode>(frameworkNode)->getStringValue();
-    }
-    //    if (frameworkName == "") {
-    //      // Now try to see if domain belongs to a framework
-
-    //      auto domainId =
-    //          CodeAnalysis::getNodeDomainName(node, ScopeStack(), tree);
-
-    //      frameworkName = CodeAnalysis::getFrameworkForDomain(domainId,
-    //      tree);
-    //    }
-
-    for (std::shared_ptr<PropertyNode> property : properties) {
-      // FIXME verify that decl inherits from _CodeGenerator
-      if (property->getName() == "streams" &&
-          decl->getNodeType() == AST::ArrayDeclaration) {
-        size_t arraySize = 0;
-        auto arrayNode = decl->getArrayIndex();
-        std::vector<ASTNode> listExprs =
-            decl->getArrayIndex()->getChildren()[0]->getChildren();
-        for (const ASTNode &expr : listExprs) {
-          if (expr->getNodeType() == AST::Int) {
-            arraySize =
-                std::static_pointer_cast<ValueNode>(expr)->getIntValue();
-          }
-        }
-        auto newStreams = std::make_shared<ListNode>(__FILE__, __LINE__);
-        auto value = property->getValue();
-        if (value->getNodeType() == AST::List) {
-          for (const auto &streamNode : value->getChildren()) {
-            if (streamNode->getNodeType() == AST::Stream) {
-              auto stream = std::static_pointer_cast<StreamNode>(streamNode);
-
-              for (int i = 0; i < arraySize; i++) {
-                auto newStreamList = resolveStreamArray(stream, decl, i);
-                newStreams->addChild(newStreamList);
-              }
-            } else if (value->getNodeType() == AST::List) {
-
-            } else {
-              LOG_ERROR()
-                  << "unexpected node type when processing stream node: "
-                  << AST::toText(value) << std::endl;
-              newStreams->addChild(value);
-            }
-          }
-          property->replaceValue(newStreams);
-        } else if (value->getNodeType() == AST::Stream) {
-
-          //   if ()
-          // for (int i = 0; i < arraySize; i++) {
-          //       builder.addNode();
-          // }
-        } else {
-          LOG_ERROR() << "unexpected node type when processing stream node: "
-                      << AST::toText(value) << std::endl;
-          newStreams->addChild(value);
-        }
-
-      } else {
-        if (property->getName() == "rate" && property->getValue() &&
-            (property->getValue()->getNodeType() == AST::Expression ||
-             property->getValue()->getNodeType() == AST::MemberAccess)) {
-          std::vector<LangError> rateErrors;
-          double rateVal = evaluateConstReal(property->getValue(), scope, tree,
-                                             &rateErrors);
-          if (rateErrors.empty()) {
-            auto rateNode = std::make_shared<ValueNode>(
-                rateVal, property->getValue()->getFilename().c_str(),
-                property->getValue()->getLine());
-            rateNode->setCompilerProperty("resolvedFrom", property->getValue());
-            property->replaceValue(rateNode);
-          }
-        }
-        resolveConstantsInNode(property->getValue(), scope, tree);
-        std::shared_ptr<ValueNode> newValue =
-            resolveConstant(property->getValue(), scope, tree, frameworkName);
-        if (!newValue) {
-          // try to resolve on global namespace
-          newValue =
-              ASTFunctions::resolveConstant(property->getValue(), scope, tree);
-        }
-        if (newValue) {
-          property->replaceValue(newValue);
-        }
-      }
-    }
-
-    if (decl->getNodeType() == AST::ArrayDeclaration) {
-      std::shared_ptr<ArrayNode> arrayNode = decl->getArrayIndex();
-      resolveConstantsInNode(arrayNode->index(), scope, tree);
-    }
-  } else if (node->getNodeType() == AST::Expression) {
-    std::shared_ptr<ExpressionNode> expr =
-        std::static_pointer_cast<ExpressionNode>(node);
+    break;
+  case AST::Declaration:
+  case AST::ArrayDeclaration:
+    resolveConstantsInDeclaration(std::static_pointer_cast<DeclarationNode>(node),
+                                  scope, tree);
+    break;
+  case AST::Expression: {
+    auto expr = std::static_pointer_cast<ExpressionNode>(node);
     if (expr->isUnary()) {
       resolveConstantsInNode(expr->getValue(), scope, tree);
-      if (expr->getValue()->getNodeType() == AST::Expression) {
-        std::shared_ptr<ExpressionNode> exprValue =
-            std::static_pointer_cast<ExpressionNode>(expr->getValue());
-        std::shared_ptr<ValueNode> newValue =
-            reduceConstExpression(exprValue, scope, tree);
-        if (newValue) {
-          exprValue->replaceValue(newValue);
-        }
+      if (auto newValue = reduceIfExpression(expr->getValue(), scope, tree)) {
+        expr->replaceValue(newValue);
       }
     } else {
       resolveConstantsInNode(expr->getLeft(), scope, tree);
       resolveConstantsInNode(expr->getRight(), scope, tree);
-      if (expr->getLeft()->getNodeType() == AST::Expression) {
-        std::shared_ptr<ExpressionNode> exprValue =
-            std::static_pointer_cast<ExpressionNode>(expr->getLeft());
-        std::shared_ptr<ValueNode> newValue =
-            reduceConstExpression(exprValue, scope, tree);
-        if (newValue) {
-          expr->replaceLeft(newValue);
-        }
+      if (auto newValue = reduceIfExpression(expr->getLeft(), scope, tree)) {
+        expr->replaceLeft(newValue);
       }
-      if (expr->getRight()->getNodeType() == AST::Expression) {
-        std::shared_ptr<ExpressionNode> exprValue =
-            std::static_pointer_cast<ExpressionNode>(expr->getRight());
-        std::shared_ptr<ValueNode> newValue =
-            reduceConstExpression(exprValue, scope, tree);
-        if (newValue) {
-          expr->replaceRight(newValue);
-        }
+      if (auto newValue = reduceIfExpression(expr->getRight(), scope, tree)) {
+        expr->replaceRight(newValue);
       }
     }
-  } else if (node->getNodeType() == AST::List) {
+    break;
+  }
+  case AST::List: {
     std::map<ASTNode, ASTNode> replaceMap;
     for (const ASTNode &element : node->getChildren()) {
       resolveConstantsInNode(element, scope, tree);
-      std::shared_ptr<ValueNode> newValue;
-      if (element->getNodeType() == AST::Expression) {
-        newValue = reduceConstExpression(
-            std::static_pointer_cast<ExpressionNode>(element), scope, tree);
-
-      } else {
-        newValue = ASTFunctions::resolveConstant(element, scope, tree);
-      }
+      std::shared_ptr<ValueNode> newValue =
+          element->getNodeType() == AST::Expression
+              ? reduceIfExpression(element, scope, tree)
+              : resolveConstant(element, scope, tree);
       if (newValue) {
         replaceMap[element] = newValue;
       }
     }
-    std::shared_ptr<ListNode> list = std::static_pointer_cast<ListNode>(node);
+    auto list = std::static_pointer_cast<ListNode>(node);
     for (auto &values : replaceMap) {
       list->replaceMember(values.second, values.first);
     }
+    break;
+  }
+  case AST::Array:
+    resolveConstantsInNode(std::static_pointer_cast<ArrayNode>(node)->index(),
+                           scope, tree);
+    break;
+  default:
+    break;
+  }
+}
 
-  } else if (node->getNodeType() == AST::Array) {
-    std::shared_ptr<ArrayNode> arrayNode =
-        std::static_pointer_cast<ArrayNode>(node);
-    std::shared_ptr<ListNode> index = arrayNode->index();
-    resolveConstantsInNode(index, scope, tree);
+ASTNode ASTFunctions::resolveStreamSource(const ASTNode &left,
+                                          ScopeStack &scope, ASTNode tree) {
+  switch (left->getNodeType()) {
+  case AST::Expression:
+    return reduceIfExpression(left, scope, tree);
+  case AST::Entity:
+  case AST::Array:
+    return resolveConstant(left, scope, tree);
+  case AST::MemberAccess: {
+    auto propertyNode = std::static_pointer_cast<MemberAccessNode>(left);
+    auto entityDecl =
+        ASTQuery::findDeclarationByName(propertyNode->getEntity(), scope, tree);
+    // Private properties stay member accesses, so that later passes
+    // report them instead of reading the declaration's value
+    if (!entityDecl ||
+        !ASTQuery::isPublicProperty(entityDecl, propertyNode->getPropertyName(),
+                                    scope, tree)) {
+      return nullptr;
+    }
+    ASTNode property =
+        entityDecl->getPropertyValue(propertyNode->getPropertyName());
+    if (!property) {
+      auto propDecl = ASTQuery::findPropertyDeclaration(
+          entityDecl, propertyNode->getPropertyName(), scope, tree);
+      if (propDecl) {
+        property = propDecl->getPropertyValue("default");
+      }
+    }
+    if (!property) {
+      return nullptr;
+    }
+    // A property naming another entity stands for it; its value replaces it
+    // when it is constant.
+    if (property->getNodeType() == AST::Entity ||
+        property->getNodeType() == AST::Array) {
+      if (auto newValue = resolveConstant(property, scope, tree)) {
+        return newValue;
+      }
+      return property;
+    }
+    return resolveConstant(left, scope, tree);
+  }
+  default:
+    return nullptr;
+  }
+}
+
+void ASTFunctions::resolveConstantsInDeclaration(
+    std::shared_ptr<DeclarationNode> decl, ScopeStack &scope, ASTNode tree) {
+  // A typeClass lists names: a group of constants is an enumeration whose
+  // members must keep their names, not turn into their values.
+  if (decl->getEntityType() == "typeClass") {
+    return;
+  }
+  // The entities of a code generator are in scope for its properties
+  // TODO namespaces
+  ASTNode internalBlocks = decl->getPropertyValue("entities");
+  if (internalBlocks && internalBlocks->getNodeType() == AST::List &&
+      ASTQuery::isCodeGenerator(
+          ASTQuery::findDeclarationByName(decl->getName(), scope, tree, {}),
+          scope, tree)) {
+    scope.push_back({decl, internalBlocks->getChildren()});
+  }
+  const std::string frameworkName = frameworkOf(decl);
+  for (const auto &property : decl->getProperties()) {
+    if (property->getName() == "streams" &&
+        decl->getNodeType() == AST::ArrayDeclaration) {
+      expandStreamArray(decl, property);
+      continue;
+    }
+    if (property->getName() == "constraints") {
+      // A constraint is self-contained: only the callable's own constants are
+      // folded, so a name from outside stays a name and validation reports it.
+      static const ASTNode noTree = std::make_shared<AST>();
+      resolveConstantsInNode(property->getValue(),
+                             {{decl, ASTQuery::getModuleEntities(decl)}},
+                             noTree);
+      continue;
+    }
+    foldRate(property, scope, tree);
+    resolveConstantsInNode(property->getValue(), scope, tree);
+    std::shared_ptr<ValueNode> newValue =
+        resolveConstant(property->getValue(), scope, tree, frameworkName);
+    if (!newValue) {
+      // try to resolve on global namespace
+      newValue = resolveConstant(property->getValue(), scope, tree);
+    }
+    if (newValue) {
+      property->replaceValue(newValue);
+    }
+  }
+  if (decl->getNodeType() == AST::ArrayDeclaration) {
+    resolveConstantsInNode(decl->getArrayIndex()->index(), scope, tree);
   }
 }
 
@@ -1757,7 +1696,7 @@ ASTFunctions::reduceConstExpression(std::shared_ptr<ExpressionNode> expr,
 int64_t ASTFunctions::evaluateConstInteger(ASTNode node, ScopeStack scope,
                                            ASTNode tree,
                                            std::vector<LangError> *errors) {
-  int result = 0;
+  int64_t result = 0;
   // No value to evaluate, such as an element of a constant that has none yet
   // (one filled by a stream while compiling)
   if (!node) {
@@ -1771,40 +1710,23 @@ int64_t ASTFunctions::evaluateConstInteger(ASTNode node, ScopeStack scope,
   if (node->getNodeType() == AST::Int) {
     return static_cast<ValueNode *>(node.get())->getIntValue();
   } else if (node->getNodeType() == AST::Array) {
-    // FIXME this seems to be evaluating the array index??
+    // An element of a constant array: Arr[2]
     ArrayNode *arrayNode = static_cast<ArrayNode *>(node.get());
-    ListNode *indexList = arrayNode->index().get();
-    if (indexList->size() == 1) {
-      int index = evaluateConstInteger(indexList->getChildren().at(0), scope,
-                                       tree, errors);
-      std::shared_ptr<DeclarationNode> declaration =
-          ASTQuery::findDeclarationByName(arrayNode->getName(), scope, tree, arrayNode->getNamespaceList());
-      if (declaration && declaration->getNodeType() == AST::ArrayDeclaration) {
-        ASTNode member = ASTQuery::getMemberFromArrayConst(declaration, index,
-                                                           tree, scope, errors);
-        std::vector<LangError> internalErrors;
-        auto integer =
-            evaluateConstInteger(member, scope, tree, &internalErrors);
-        if (internalErrors.size() == 0) {
-          return integer;
-        }
-        LangError error;
-        error.type = LangError::InvalidIndexType;
-        error.lineNumber = arrayNode->index()->getLine();
-        error.errorTokens.push_back(arrayNode->getName());
-        if (errors) {
-          errors->push_back(error);
-        }
-        return 0;
+    ASTNode member;
+    if (constArrayElement(arrayNode, scope, tree, errors, member)) {
+      std::vector<LangError> internalErrors;
+      auto integer = evaluateConstInteger(member, scope, tree, &internalErrors);
+      if (internalErrors.empty()) {
+        return integer;
       }
+      LangError error;
+      error.type = LangError::InvalidIndexType;
+      error.lineNumber = arrayNode->index()->getLine();
+      error.errorTokens.push_back(arrayNode->getName());
+      addError(errors, error);
+      return 0;
     }
-    LangError error;
-    error.type = LangError::InvalidType;
-    error.lineNumber = arrayNode->getLine();
-    error.errorTokens.push_back(arrayNode->getName());
-    if (errors) {
-      errors->push_back(error);
-    }
+    addError(errors, invalidTypeError(node, arrayNode->getName()));
   } else if (node->getNodeType() == AST::Entity) {
     std::shared_ptr<EntityNode> nameNode =
         std::static_pointer_cast<EntityNode>(node);
@@ -1887,6 +1809,10 @@ double ASTFunctions::evaluateConstReal(ASTNode node, ScopeStack scope,
                                        ASTNode tree,
                                        std::vector<LangError> *errors) {
   double result = 0;
+  if (!node) {
+    addError(errors, invalidTypeError(node, ""));
+    return 0.0;
+  }
   if (node->getNodeType() == AST::Real) {
     return static_cast<ValueNode *>(node.get())->getRealValue();
   } else if (node->getNodeType() == AST::MemberAccess) {
@@ -1941,13 +1867,9 @@ double ASTFunctions::evaluateConstReal(ASTNode node, ScopeStack scope,
   } else if (node->getNodeType() == AST::Int) {
     return static_cast<ValueNode *>(node.get())->getIntValue();
   } else if (node->getNodeType() == AST::Array) {
-    ArrayNode *arrayNode = static_cast<ArrayNode *>(node.get());
-    std::shared_ptr<DeclarationNode> declaration =
-        ASTQuery::findDeclarationByName(arrayNode->getName(), scope, tree, arrayNode->getNamespaceList());
-    int index = evaluateConstInteger(arrayNode->index(), scope, tree, errors);
-    if (declaration && declaration->getNodeType() == AST::ArrayDeclaration) {
-      ASTNode member = ASTQuery::getMemberFromArrayConst(declaration, index,
-                                                         tree, scope, errors);
+    ASTNode member;
+    if (constArrayElement(static_cast<ArrayNode *>(node.get()), scope, tree,
+                          errors, member)) {
       return evaluateConstReal(member, scope, tree, errors);
     }
   } else if (node->getNodeType() == AST::Entity) {
@@ -1956,37 +1878,17 @@ double ASTFunctions::evaluateConstReal(ASTNode node, ScopeStack scope,
         ASTQuery::findDeclarationByName(blockNode->getName(), scope, tree,
                                         blockNode->getNamespaceList());
     if (!declaration) {
-      LangError error;
-      error.type = LangError::UndeclaredSymbol;
-      error.lineNumber = node->getLine();
-      //            error.errorTokens.push_back(blockNode->getName());
-      //            error.errorTokens.push_back(blockNode->getNamespace());
-      std::string blockName = "";
-      if (blockNode->getScopeLevels()) {
-        for (unsigned int i = 0; i < blockNode->getScopeLevels(); i++) {
-          blockName += blockNode->getScopeAt(i);
-          blockName += "::";
-        }
-      }
-      blockName += blockNode->getName();
-      error.errorTokens.push_back(blockName);
-      errors->push_back(error);
+      addError(errors, undeclaredError(node, writtenName(*blockNode)));
     }
     if (declaration && declaration->getNodeType() == AST::Declaration) {
       ASTNode value = ASTQuery::getValueFromConstEntity(declaration.get());
-      if (value->getNodeType() == AST::Int ||
-          value->getNodeType() == AST::Real) {
+      if (value && (value->getNodeType() == AST::Int ||
+                    value->getNodeType() == AST::Real)) {
         return static_cast<ValueNode *>(value.get())->toReal();
-      } else {
-        // Do something?
       }
     }
   } else {
-    LangError error;
-    error.type = LangError::InvalidType;
-    error.lineNumber = node->getLine();
-    error.errorTokens.push_back("");
-    errors->push_back(error);
+    addError(errors, invalidTypeError(node, ""));
   }
   return result;
 }
@@ -1996,16 +1898,16 @@ std::string ASTFunctions::evaluateConstString(ASTNode node, ScopeStack scope,
                                               std::string currentFramework,
                                               std::vector<LangError> *errors) {
   std::string result;
+  if (!node) {
+    addError(errors, invalidTypeError(node, ""));
+    return result;
+  }
   if (node->getNodeType() == AST::String) {
     return std::static_pointer_cast<ValueNode>(node)->getStringValue();
   } else if (node->getNodeType() == AST::Array) {
-    auto arrayNode = std::static_pointer_cast<ArrayNode>(node);
-    std::shared_ptr<DeclarationNode> declaration =
-        ASTQuery::findDeclarationByName(arrayNode->getName(), scope, tree, arrayNode->getNamespaceList());
-    int index = evaluateConstInteger(arrayNode->index(), scope, tree, errors);
-    if (declaration && declaration->getNodeType() == AST::ArrayDeclaration) {
-      ASTNode member = ASTQuery::getMemberFromArrayConst(declaration, index,
-                                                         tree, scope, errors);
+    ASTNode member;
+    if (constArrayElement(static_cast<ArrayNode *>(node.get()), scope, tree,
+                          errors, member)) {
       return evaluateConstString(member, scope, tree, currentFramework, errors);
     }
   } else if (node->getNodeType() == AST::Entity) {
@@ -2015,32 +1917,14 @@ std::string ASTFunctions::evaluateConstString(ASTNode node, ScopeStack scope,
                                         blockNode->getNamespaceList(),
                                         currentFramework);
     if (!declaration) {
-      LangError error;
-      error.type = LangError::UndeclaredSymbol;
-      error.lineNumber = node->getLine();
-      //            error.errorTokens.push_back(blockNode->getName());
-      //            error.errorTokens.push_back(blockNode->getNamespace());
-      std::string blockName = "";
-      if (blockNode->getScopeLevels()) {
-        for (unsigned int i = 0; i < blockNode->getScopeLevels(); i++) {
-          blockName += blockNode->getScopeAt(i);
-          blockName += "::";
-        }
-      }
-      blockName += blockNode->getName();
-      error.errorTokens.push_back(blockName);
-      errors->push_back(error);
+      addError(errors, undeclaredError(node, writtenName(*blockNode)));
     }
     if (declaration && declaration->getNodeType() == AST::Declaration) {
       ASTNode value = ASTQuery::getValueFromConstEntity(declaration.get());
-      if (value) {
-        if (value->getNodeType() == AST::String ||
-            value->getNodeType() == AST::Int ||
-            value->getNodeType() == AST::Real) {
-          return std::static_pointer_cast<ValueNode>(value)->toString();
-        }
-      } else {
-        // Do something?
+      if (value && (value->getNodeType() == AST::String ||
+                    value->getNodeType() == AST::Int ||
+                    value->getNodeType() == AST::Real)) {
+        return std::static_pointer_cast<ValueNode>(value)->toString();
       }
     }
   } else if (node->getNodeType() == AST::MemberAccess) {
@@ -2066,13 +1950,8 @@ std::string ASTFunctions::evaluateConstString(ASTNode node, ScopeStack scope,
   if (node->getNodeType() == AST::String || node->getNodeType() == AST::Int ||
       node->getNodeType() == AST::Real) {
     return std::static_pointer_cast<ValueNode>(node)->toString();
-  } else {
-    LangError error;
-    error.type = LangError::InvalidType;
-    error.lineNumber = node->getLine();
-    error.errorTokens.push_back("");
-    errors->push_back(error);
   }
+  addError(errors, invalidTypeError(node, ""));
   return result;
 }
 
@@ -2131,7 +2010,6 @@ ASTFunctions::processAnonDeclsForScope(const std::vector<ASTNode> scopeTree) {
         auto blocks = decl->getPropertyValue("entities");
         //          Q_ASSERT(streams && blocks);
         if (streams && blocks) {
-
           auto streamDecls = processAnonDeclsForScope(streams->getChildren());
           for (const auto &node : streamDecls) {
             blocks->addChild(node);

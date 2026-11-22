@@ -131,6 +131,11 @@ public:
                           ScopeStack scope, ASTNode tree,
                           std::vector<LangError> *errors = nullptr);
 
+  // Number of values in the generator range start..step..end, as the code
+  // generator expands it: counts up with a positive step, down with a
+  // negative one, and is empty otherwise.
+  static int64_t generatorRangeSize(int64_t start, int64_t end, int64_t step);
+
   static int getEntityDeclaredSize(std::shared_ptr<DeclarationNode> entityDecl,
                                    ScopeStack scope, ASTNode tree,
                                    std::vector<LangError> *errors = nullptr);
@@ -185,6 +190,9 @@ public:
   // Module Query
   static std::vector<ASTNode>
   getModuleEntities(std::shared_ptr<DeclarationNode> moduleDecl);
+  // What a callable declares itself: its entities, then its ports
+  static std::vector<ASTNode>
+  getCallableMembers(std::shared_ptr<DeclarationNode> callableDecl);
 
   static std::vector<ASTNode>
   getStateMachineEntities(std::shared_ptr<DeclarationNode> stateDecl);

@@ -228,7 +228,6 @@ private:
 
 bool reconstructGraph(const SerializedASTGraph &graph,
                       std::vector<ASTNode> &outRoots) {
-
   std::vector<ASTNode> nodes(graph.nodes.size() + 1, nullptr);
 
   // Pass 1: Instantiate all AST node objects

@@ -115,6 +115,21 @@ TEST(Schema, ConstrainedList) {
   EXPECT_EQ(errors[3].lineNumber, 76);
 }
 
+TEST(Schema, ConstrainedListSliceOfUndeclaredArray) {
+  ASTNode tree = AST::parseFile(
+      TESTS_SOURCE_DIR "schema/04_constrainedList_undeclared.stride");
+  ASSERT_TRUE(tree != nullptr);
+  ASTFunctions::preprocess(tree);
+  std::vector<LangError> errors;
+  ASTValidation::validateTypes(tree, errors, {}, tree);
+  // The slice is reported, not dereferenced
+  bool constraintFail = false;
+  for (const auto &err : errors) {
+    constraintFail |= err.type == LangError::ConstraintFail;
+  }
+  EXPECT_TRUE(constraintFail);
+}
+
 TEST(Schema, StrictValidation) {
   auto strideroot = ASTFunctions::getDefaultStrideRoot();
   ASTNode tree;
@@ -255,6 +270,17 @@ TEST(Schema, NumericConstraintsAndGuards) {
   EXPECT_EQ(errors[6].lineNumber, 106); // maximum: 5 (< 10)
   EXPECT_EQ(errors[7].lineNumber, 120); // multipleOf: -0.5
   EXPECT_EQ(errors[8].lineNumber, 135); // exclusiveMaximum: 5.0 (<= 5.0)
+  // Inclusive bounds may be equal; an exclusive bound makes equality fail,
+  // and the message says which rule applies.
+  ASSERT_EQ(errors.size(), 9u);
+  ASSERT_EQ(errors[6].errorTokens.size(), 4u);
+  EXPECT_EQ(errors[6].errorTokens[2],
+            "minimum must be less than or equal to maximum");
+  EXPECT_EQ(errors[6].errorTokens[3], "10 > 5");
+  ASSERT_EQ(errors[8].errorTokens.size(), 4u);
+  EXPECT_EQ(errors[8].errorTokens[2],
+            "minimum must be less than maximum when a bound is exclusive");
+  EXPECT_NE(errors[8].errorTokens[3].find(" >= "), std::string::npos);
 }
 TEST(Schema, LiteralEnumsInAllowedTypes) {
   auto strideroot = ASTFunctions::getDefaultStrideRoot();
@@ -464,4 +490,60 @@ TEST(Schema, PureDataSelfContainedWithoutPreprocess) {
   EXPECT_EQ(errors.size(), 10);
   EXPECT_EQ(errors[0].type, LangError::InvalidPortType);
   EXPECT_EQ(errors[1].type, LangError::ConstraintFail);
+}
+
+TEST(Schema, NamesInFrameworkCodeValidatedAlike) {
+  // Gain and Table belong to framework Fw. From code in Fw, an entity, an
+  // array element and a call all find them the same way.
+  ASTNode tree =
+      AST::parseFile(TESTS_SOURCE_DIR "schema/16_framework_names.stride");
+  ASSERT_TRUE(tree != nullptr);
+  std::vector<ASTNode> streams;
+  for (const auto &node : tree->getChildren()) {
+    if (node->getNodeType() == AST::Declaration ||
+        node->getNodeType() == AST::ArrayDeclaration) {
+      node->setCompilerProperty(
+          "framework", std::make_shared<ValueNode>(std::string("Fw"), "", 0));
+    } else if (node->getNodeType() == AST::Stream) {
+      streams.push_back(node);
+    }
+  }
+  ASSERT_EQ(streams.size(), 2u);
+  for (const auto &stream : streams) {
+    std::vector<LangError> errors;
+    ASTValidation::validateTypes(stream, errors, {}, tree, {}, "Fw");
+    for (const auto &err : errors) {
+      EXPECT_NE(err.type, LangError::UndeclaredSymbol)
+          << err.getErrorText();
+    }
+  }
+  // Outside the framework they are not found
+  std::vector<LangError> errors;
+  ASTValidation::validateTypes(streams[0], errors, {}, tree, {}, "Other");
+  bool undeclared = false;
+  for (const auto &err : errors) {
+    undeclared |= err.type == LangError::UndeclaredSymbol;
+  }
+  EXPECT_TRUE(undeclared);
+}
+
+TEST(Schema, ConstraintsAreValidated) {
+  // A constraint is self-contained: it sees the ports and entities of its
+  // callable and calls library functions. Any other name is undeclared there,
+  // a global constant and a global signal as much as a name declared nowhere.
+  ASTNode tree =
+      AST::parseFile(TESTS_SOURCE_DIR "schema/17_constraint_names.stride");
+  ASSERT_TRUE(tree != nullptr);
+  ASTFunctions::preprocess(tree);
+  std::vector<LangError> errors;
+  ASTValidation::validateTypes(tree, errors, {}, tree);
+  std::vector<std::pair<std::string, int>> undeclared;
+  for (const auto &err : errors) {
+    if (err.type == LangError::UndeclaredSymbol) {
+      undeclared.emplace_back(err.errorTokens.at(0), err.lineNumber);
+    }
+  }
+  const std::vector<std::pair<std::string, int>> expected{
+      {"Limit", 20}, {"Threshold", 21}, {"Missing", 22}};
+  EXPECT_EQ(undeclared, expected);
 }

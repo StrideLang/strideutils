@@ -28,7 +28,6 @@ TEST(Library, ImportRaw) {
 }
 
 TEST(Library, Import) {
-
   auto tree = AST::parseFile(TESTS_SOURCE_DIR "library/01_import.stride");
 
   ASTFunctions::preprocess(tree);

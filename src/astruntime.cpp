@@ -2,6 +2,7 @@
 #include "stride/utils/logger.h"
 
 #include <cassert>
+#include <map>
 #include <iostream>
 
 using namespace strd;
@@ -283,6 +284,7 @@ void ASTRuntime::nodesOr(ASTNode &node1, ASTNode &node2, ASTNode &output,
         std::static_pointer_cast<ValueNode>(node1)->getSwitchValue() ||
         std::static_pointer_cast<ValueNode>(node2)->getSwitchValue());
     status.ok = true;
+    return;
   }
   status.ok = false;
 }
@@ -297,6 +299,7 @@ void ASTRuntime::nodesAnd(ASTNode &node1, ASTNode &node2, ASTNode &output,
         std::static_pointer_cast<ValueNode>(node1)->getSwitchValue() &&
         std::static_pointer_cast<ValueNode>(node2)->getSwitchValue());
     status.ok = true;
+    return;
   }
   status.ok = false;
 }
@@ -309,6 +312,7 @@ void ASTRuntime::nodeNot(ASTNode &node1, ASTNode &output,
     outSwitch->setBoolValue(
         !std::static_pointer_cast<ValueNode>(node1)->getSwitchValue());
     status.ok = true;
+    return;
   }
   status.ok = false;
 }
@@ -325,89 +329,63 @@ void ASTRuntime::resolveFunction(
     std::shared_ptr<FunctionNode> constraintFunction,
     std::vector<ASTNode> input, std::vector<ASTNode> output,
     StrideRuntimeStatus &status) {
-  if (constraintFunction->getName() == "NotEqual") {
-    // TODO we should not need to check as it has been checked before.
-    if (input.size() == 2) {
-      nodesAreNotEqual(input[0], input[1], output[0], status);
-    } else {
-      LOG_ERROR() << "ERROR: constraint function NotEqual fail." << std::endl;
+  using Comparison =
+      void (*)(ASTNode &, ASTNode &, ASTNode &, StrideRuntimeStatus &);
+  static const std::map<std::string, Comparison> comparisons = {
+      {"Equal", &ASTRuntime::nodesAreEqual},
+      {"NotEqual", &ASTRuntime::nodesAreNotEqual},
+      {"Greater", &ASTRuntime::nodesIsGreater},
+      {"Less", &ASTRuntime::nodesIsLesser},
+      {"GreaterOrEqual", &ASTRuntime::nodesIsGreater},
+      {"LessOrEqual", &ASTRuntime::nodesIsLesser}};
+  auto switchValue = [](const ASTNode &node) {
+    return std::static_pointer_cast<ValueNode>(node)->getSwitchValue();
+  };
+  auto setSwitch = [](const ASTNode &node, bool value) {
+    std::static_pointer_cast<ValueNode>(node)->setBoolValue(value);
+  };
+  // TODO we should not need to check the arguments as they have been
+  // checked before.
+  auto hasArguments = [&](size_t count) {
+    if (input.size() == count && !output.empty()) {
+      return true;
     }
-  } else if (constraintFunction->getName() == "Equal") {
-    if (input.size() == 2) {
-      nodesAreEqual(input[0], input[1], output[0], status);
-    } else {
-      LOG_ERROR() << "ERROR: constraint function Equal fail." << std::endl;
+    LOG_ERROR() << "ERROR: constraint function "
+                << constraintFunction->getName() << " fail." << std::endl;
+    return false;
+  };
+
+  const std::string name = constraintFunction->getName();
+  auto comparison = comparisons.find(name);
+  if (comparison != comparisons.end()) {
+    if (!hasArguments(2)) {
+      return;
     }
-  } else if (constraintFunction->getName() == "Greater") {
-    if (input.size() == 2) {
-      nodesAreNotEqual(input[0], input[1], output[0], status);
-    } else {
-      LOG_ERROR() << "ERROR: constraint function Greater fail." << std::endl;
-    }
-  } else if (constraintFunction->getName() == "GreaterOrEqual") {
-    if (input.size() == 2) {
-      ASTNode outNode, outNode2;
-      nodesIsGreater(input[0], input[1], output[0], status);
-      bool greater =
-          std::static_pointer_cast<ValueNode>(output[0])->getSwitchValue();
+    comparison->second(input[0], input[1], output[0], status);
+    if (name == "GreaterOrEqual" || name == "LessOrEqual") {
+      // The strict comparison, or equal
+      bool strict = switchValue(output[0]);
       if (status.ok) {
         nodesAreEqual(input[0], input[1], output[0], status);
       }
-      std::static_pointer_cast<ValueNode>(output[0])->setBoolValue(
-          std::static_pointer_cast<ValueNode>(output[0])->getSwitchValue() ||
-          greater);
-    } else {
-      LOG_ERROR() << "ERROR: constraint function GreaterOrEqual fail."
-                << std::endl;
+      setSwitch(output[0], switchValue(output[0]) || strict);
     }
-  } else if (constraintFunction->getName() == "Less") {
-    if (input.size() == 2) {
-      nodesIsLesser(input[0], input[1], output[0], status);
-    } else {
-      LOG_ERROR() << "ERROR: constraint function Less fail." << std::endl;
+  } else if (name == "IsNone" || name == "IsNotNone") {
+    if (!hasArguments(1)) {
+      return;
     }
-  } else if (constraintFunction->getName() == "LessOrEqual") {
-    if (input.size() == 2) {
-      ASTNode outNode, outNode2;
-      nodesIsLesser(input[0], input[1], output[0], status);
-      bool lesser =
-          std::static_pointer_cast<ValueNode>(output[0])->getSwitchValue();
-      if (status.ok) {
-        nodesAreEqual(input[0], input[1], output[0], status);
-      }
-      std::static_pointer_cast<ValueNode>(output[0])->setBoolValue(
-          std::static_pointer_cast<ValueNode>(output[0])->getSwitchValue() ||
-          lesser);
-    } else {
-      LOG_ERROR() << "ERROR: constraint function LessOrEqual fail." << std::endl;
-    }
-  } else if (constraintFunction->getName() == "IsNone") {
-    if (input.size() == 1) {
-      std::static_pointer_cast<ValueNode>(output[0])->setBoolValue(
-          input[0]->getNodeType() == AST::None);
-      status.ok = true;
-    } else {
-      LOG_ERROR() << "ERROR: constraint function IsNone fail." << std::endl;
-    }
-  } else if (constraintFunction->getName() == "IsNotNone") {
-    if (input.size() == 1) {
-      std::static_pointer_cast<ValueNode>(output[0])->setBoolValue(
-          input[0]->getNodeType() != AST::None);
-      status.ok = true;
-    } else {
-      LOG_ERROR() << "ERROR: constraint function IsNotNone fail." << std::endl;
-    }
-  } else if (constraintFunction->getName() == "Error") {
+    bool isNone = input[0]->getNodeType() == AST::None;
+    setSwitch(output[0], name == "IsNone" ? isNone : !isNone);
+    status.ok = true;
+  } else if (name == "Error") {
     if (input.size() == 1 && input[0]->getNodeType() == AST::Switch &&
-        std::static_pointer_cast<ValueNode>(input[0])->getSwitchValue()) {
-      //      LOG_ERROR() << "Constraint: ERROR";
+        switchValue(input[0])) {
       status.ok = false;
       LangError &err = status.err;
       err.type = LangError::ConstraintFail;
       err.errorTokens.push_back("");
       err.errorTokens.push_back(constraintFunction->getFilename());
       err.errorTokens.push_back(std::to_string(constraintFunction->getLine()));
-
       auto errorMsg = constraintFunction->getPropertyValue("message");
       if (errorMsg && errorMsg->getNodeType() == AST::String) {
         err.errorTokens.push_back(
@@ -418,17 +396,8 @@ void ASTRuntime::resolveFunction(
     } else {
       status.ok = true;
     }
-  } else if (constraintFunction->getName() == "Or") {
-    assert(0 == 1);
-    status.ok = false;
+  } else if (name == "Or" || name == "And" || name == "Xor" || name == "Not") {
     // TODO implement bitwise operators in constraints
-  } else if (constraintFunction->getName() == "And") {
-    assert(0 == 1);
-    status.ok = false;
-  } else if (constraintFunction->getName() == "Xor") {
-    assert(0 == 1);
-    status.ok = false;
-  } else if (constraintFunction->getName() == "Not") {
     assert(0 == 1);
     status.ok = false;
   } else {

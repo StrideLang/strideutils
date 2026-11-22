@@ -1,0 +1,22 @@
+type Allowed1 { typeName: "allowed1"}
+
+type ListConstraints {
+    typeName: "listConstraints"
+    properties: [
+        typeProperty {
+            name: "allowedTypes"
+            allowedTypes: [
+                constrainedList {
+                    allowed: [ Allowed1 ]
+                }
+            ]
+            default: []
+            required: off
+        }
+    ]
+}
+
+# A slice of an array that is not declared
+listConstraints Undeclared {
+    allowedTypes: Missing[0:2]
+}

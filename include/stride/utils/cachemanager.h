@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -198,6 +199,25 @@ private:
   static std::filesystem::path getOsUserCacheDir();
   static bool isDirectoryWritable(const std::filesystem::path &dir);
   void maybeAutoPrune(const std::filesystem::path &cacheDir);
+  void countMiss(bool invalidated);
+  void countHit();
+  // Whether a cache of sourceFile (and its dependencies) is still current
+  static bool isSourceFresh(
+      const CacheEnvelopeHeader &header, const std::filesystem::path &sourceFile,
+      const std::vector<std::filesystem::path> &dependencies);
+  // Reads cacheFile when its header is valid for this compiler and system and
+  // isFresh accepts it. Counts the miss when it returns false; the caller
+  // counts the hit.
+  template <typename Byte>
+  bool readCacheEnvelope(
+      const std::filesystem::path &cacheFile, const std::string &systemTag,
+      const std::function<bool(const CacheEnvelopeHeader &)> &isFresh,
+      CacheEnvelopeHeader &header, std::vector<Byte> &payload);
+  // Atomically writes header + payload to cacheFile, counts the write and
+  // triggers auto-pruning. Returns false if nothing was written.
+  bool writeCacheEnvelope(const std::filesystem::path &cacheFile,
+                          const CacheEnvelopeHeader &header,
+                          const void *payload, size_t payloadSize);
 
   mutable std::mutex m_mutex;
   bool m_enabled{true};

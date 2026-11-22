@@ -1,0 +1,2 @@
+constant Gains[3] { value: [ 0.5, 1.5, 2.5 ] }
+constant Labels[2] { value: [ "low", "high" ] }

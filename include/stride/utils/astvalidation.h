@@ -133,6 +133,10 @@ public:
       bool optional = false, bool verbose = true);
 
 protected:
+  // Steps of validateTypesForDeclaration and validateConstrainedList
+  struct PortCheck;
+  struct ListCheck;
+
   static void validateTypesForDeclaration(
       std::shared_ptr<DeclarationNode> decl, ScopeStack scopeStack,
       std::vector<LangError> &errors, ASTNode tree,

@@ -28,6 +28,7 @@
 #include "stride/parser/ast.h"
 #include "stride/parser/declarationnode.h"
 #include "stride/parser/expressionnode.h"
+#include "stride/parser/functionnode.h"
 #include "stride/parser/streamnode.h"
 #include "stride/parser/valuenode.h"
 
@@ -161,6 +162,34 @@ public:
                              std::vector<std::string> namespaces);
 
 protected:
+  // Steps of insertRequiredObjectsForNode
+  static void insertForFunction(
+      std::shared_ptr<FunctionNode> func,
+      std::map<std::string, std::vector<ASTNode>> &objects, ASTNode tree,
+      ScopeStack *platformScope, std::string currentFramework,
+      std::set<const void *> *processedNodes);
+  static void insertForDeclaration(
+      std::shared_ptr<DeclarationNode> declaration,
+      std::map<std::string, std::vector<ASTNode>> &objects, ASTNode tree,
+      ScopeStack *platformScope, std::string currentFramework,
+      std::set<const void *> *processedNodes);
+
+  // Steps of fillDefaultPropertiesForNode
+  static void fillDeclarationDefaults(std::shared_ptr<DeclarationNode> destBlock,
+                                      const std::vector<ASTNode> &scopeNodes);
+  static void fillFunctionDefaults(std::shared_ptr<FunctionNode> destFunc,
+                                   const std::vector<ASTNode> &scopeNodes);
+
+  // Steps of resolveConstantsInNode
+  static void resolveConstantsInDeclaration(std::shared_ptr<DeclarationNode> decl,
+                                            ScopeStack &scope, ASTNode tree);
+  // The value that replaces the source of a stream, or nullptr
+  static ASTNode resolveStreamSource(const ASTNode &left, ScopeStack &scope,
+                                     ASTNode tree);
+  // The folded value of a constant expression, or nullptr for other nodes
+  static std::shared_ptr<ValueNode>
+  reduceIfExpression(const ASTNode &node, ScopeStack &scope, ASTNode tree);
+
   // Anonymous declaration helper functions
   static std::vector<ASTNode>
   processAnonDeclsForScope(const std::vector<ASTNode> scopeTree);

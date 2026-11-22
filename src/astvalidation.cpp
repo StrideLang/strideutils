@@ -18,6 +18,461 @@
 
 using namespace strd;
 
+namespace {
+
+bool contains(const std::vector<std::string> &names, const std::string &name) {
+  return std::find(names.begin(), names.end(), name) != names.end();
+}
+
+std::string joinNames(const std::vector<std::string> &names) {
+  std::string joined;
+  for (size_t i = 0; i < names.size(); i++) {
+    if (i > 0) {
+      joined += ",";
+    }
+    joined += names[i];
+  }
+  return joined;
+}
+
+bool readInt(const ASTNode &node, int64_t &out) {
+  if (!node || node->getNodeType() != AST::Int) {
+    return false;
+  }
+  out = std::static_pointer_cast<ValueNode>(node)->getIntValue();
+  return true;
+}
+
+// An Int or a Real, as a Real
+bool readNumber(const ASTNode &node, double &out) {
+  if (!node ||
+      (node->getNodeType() != AST::Int && node->getNodeType() != AST::Real)) {
+    return false;
+  }
+  out = std::static_pointer_cast<ValueNode>(node)->toReal();
+  return true;
+}
+
+std::string frameworkOf(const ASTNode &node) {
+  ASTNode frameworkNode = node->getCompilerProperty("framework");
+  if (frameworkNode && frameworkNode->getNodeType() == AST::String) {
+    return std::static_pointer_cast<ValueNode>(frameworkNode)->getStringValue();
+  }
+  return std::string();
+}
+
+// An error located at `at` (file, line and columns).
+void reportAt(std::vector<LangError> &errors, LangError::ErrorType type,
+              const ASTNode &at, std::vector<std::string> tokens) {
+  LangError error;
+  at->copyLocationTo(error);
+  error.type = type;
+  error.errorTokens = std::move(tokens);
+  errors.push_back(std::move(error));
+}
+
+// A wrong type for a property, located at the line of `at`.
+void reportInvalidPortType(std::vector<LangError> &errors, const ASTNode &at,
+                           std::vector<std::string> tokens) {
+  LangError error;
+  error.type = LangError::InvalidPortType;
+  error.lineNumber = at->getLine();
+  error.filename = at->getFilename();
+  error.errorTokens = std::move(tokens);
+  errors.push_back(std::move(error));
+}
+
+// A value that breaks a constraint:
+// [entity type, property, constraint, value]
+void reportConstraintFail(std::vector<LangError> &errors,
+                          const std::shared_ptr<DeclarationNode> &declaration,
+                          const std::string &portName,
+                          const ASTNode &constrainDecl,
+                          const ASTNode &portValue) {
+  reportAt(errors, LangError::ConstraintFail, portValue,
+           {declaration->getEntityType(), portName, AST::toText(constrainDecl),
+            AST::toText(portValue)});
+}
+
+// A name as written, with its qualifier: Ns::Name
+std::string writtenName(AST &node, const std::string &name) {
+  std::string written;
+  for (unsigned int i = 0; i < node.getScopeLevels(); i++) {
+    written += node.getScopeAt(i) + "::";
+  }
+  return written + name;
+}
+
+// The declaration a name refers to, looked up from the parent namespace.
+std::shared_ptr<DeclarationNode>
+findReferencedDecl(const ASTNode &node, const ScopeStack &scopeStack,
+                   ASTNode tree, const std::vector<std::string> &parentNamespace,
+                   const std::string &framework) {
+  std::vector<std::string> namespaces = node->getNamespaceList();
+  namespaces.insert(namespaces.begin(), parentNamespace.begin(),
+                    parentNamespace.end());
+  return ASTQuery::findDeclarationByName(ASTQuery::getNodeName(node),
+                                         scopeStack, tree, namespaces,
+                                         framework);
+}
+
+// The type a declaration is an instance of; a type is its own type.
+std::shared_ptr<DeclarationNode>
+resolveTypeDecl(const std::shared_ptr<DeclarationNode> &decl,
+                const ScopeStack &scopeStack, ASTNode tree,
+                const std::vector<std::string> &parentNamespace,
+                const std::string &framework) {
+  if (decl->getEntityType() == "type" ||
+      decl->getEntityType() == "platformEntity") {
+    return decl;
+  }
+  auto typeDecl =
+      ASTQuery::findTypeDeclaration(decl, scopeStack, tree, framework);
+  if (!typeDecl) {
+    typeDecl = ASTQuery::findTypeDeclarationByName(
+        decl->getEntityType(), scopeStack, tree, parentNamespace, framework);
+  }
+  return typeDecl;
+}
+
+// Whether the type, or a type it inherits from, is one of `names`.
+bool typeOrAncestorIn(const std::shared_ptr<DeclarationNode> &typeDecl,
+                      const std::vector<std::string> &names,
+                      const ScopeStack &scopeStack, ASTNode tree) {
+  if (!typeDecl) {
+    return false;
+  }
+  if (contains(names, typeDecl->getName())) {
+    return true;
+  }
+  for (const auto &inherited :
+       ASTQuery::getInheritedTypes(typeDecl, scopeStack, tree)) {
+    if (contains(names, inherited->getName())) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Entities that hold a value, which `_Entity` matches. Modules, types, ports
+// and domains are not values.
+bool holdsValue(const std::string &entityType) {
+  static const std::set<std::string> notValues = {
+      "module",           "reaction",          "loop",
+      "type",             "mainInputPort",     "mainOutputPort",
+      "propertyInputPort", "propertyOutputPort", "port",
+      "domainDefinition", "platformModule"};
+  return notValues.count(entityType) == 0;
+}
+
+// The type name of a literal value, or "" for other nodes.
+std::string literalTypeName(const ASTNode &node) {
+  switch (node->getNodeType()) {
+  case AST::String:
+    return "_StringLiteral";
+  case AST::Int:
+    return "_IntLiteral";
+  case AST::Real:
+    return "_RealLiteral";
+  case AST::Switch:
+    return "_SwitchLiteral";
+  default:
+    return std::string();
+  }
+}
+
+// A literal named in allowedTypes, written the way matchesAllowedType
+// compares it: 3, 0.5, on, "text". "" for other nodes.
+std::string literalAllowedName(const ASTNode &node) {
+  auto value = [&]() { return std::static_pointer_cast<ValueNode>(node); };
+  switch (node->getNodeType()) {
+  case AST::Int:
+    return std::to_string(value()->getIntValue());
+  case AST::Real: {
+    std::ostringstream ss;
+    ss << value()->toReal();
+    return ss.str();
+  }
+  case AST::Switch:
+    return value()->getSwitchValue() ? "on" : "off";
+  case AST::String:
+    return "\"" + value()->getStringValue() + "\"";
+  default:
+    return std::string();
+  }
+}
+
+// Whether `value` equals a number written in `names` (within 1e-6).
+bool matchesNumberName(double value, const std::vector<std::string> &names) {
+  for (const auto &name : names) {
+    try {
+      size_t idx = 0;
+      double d = std::stod(name, &idx);
+      if (idx == name.size() && std::abs(d - value) < 1e-6) {
+        return true;
+      }
+    } catch (...) {
+    }
+  }
+  return false;
+}
+
+std::string guardSubject(const std::shared_ptr<DeclarationNode> &constrainDecl,
+                         const std::string &entityType) {
+  return constrainDecl->getName().empty() ? entityType
+                                          : constrainDecl->getName();
+}
+
+// Reports a ConstraintFail when multipleOf is not above zero.
+template <typename T, typename ReadValue>
+void checkPositiveMultipleOf(
+    const std::shared_ptr<DeclarationNode> &constrainDecl,
+    const std::string &entityType, ReadValue readValue,
+    std::vector<LangError> &errors) {
+  ASTNode multNode = constrainDecl->getPropertyValue("multipleOf");
+  T value{};
+  if (readValue(multNode, value) && value <= 0) {
+    reportAt(errors, LangError::ConstraintFail, multNode,
+             {guardSubject(constrainDecl, entityType), "multipleOf",
+              "multipleOf must be greater than 0", std::to_string(value)});
+  }
+}
+
+// Reports a ConstraintFail when the Int `minName` is above `maxName`.
+void checkCountOrder(const std::shared_ptr<DeclarationNode> &constrainDecl,
+                     const std::string &entityType, const std::string &minName,
+                     const std::string &maxName,
+                     std::vector<LangError> &errors) {
+  ASTNode minNode = constrainDecl->getPropertyValue(minName);
+  ASTNode maxNode = constrainDecl->getPropertyValue(maxName);
+  int64_t minVal = 0;
+  int64_t maxVal = 0;
+  if (readInt(minNode, minVal) && readInt(maxNode, maxVal) && minVal > maxVal) {
+    reportAt(errors, LangError::ConstraintFail, maxNode,
+             {guardSubject(constrainDecl, entityType), minName + "/" + maxName,
+              minName + " must be less than or equal to " + maxName,
+              std::to_string(minVal) + " > " + std::to_string(maxVal)});
+  }
+}
+
+// How constrainedInt and constrainedReal read and compare their numbers.
+struct IntValues {
+  using T = int64_t;
+  static bool read(const ASTNode &node, T &out) { return readInt(node, out); }
+  static bool isMultiple(T value, T step) { return value % step == 0; }
+  static bool equal(T a, T b) { return a == b; }
+};
+
+struct RealValues {
+  using T = double;
+  static bool read(const ASTNode &node, T &out) {
+    return readNumber(node, out);
+  }
+  static bool isMultiple(T value, T step) {
+    double quotient = value / step;
+    return std::abs(quotient - std::round(quotient)) <= 1e-6;
+  }
+  static bool equal(T a, T b) { return std::abs(a - b) < 1e-6; }
+};
+
+// Checks a number against a constrainedInt or constrainedReal. Returns false
+// when the value is not a number of that kind.
+template <typename Values>
+bool checkNumericConstraints(
+    const std::shared_ptr<DeclarationNode> &constrainDecl,
+    const std::shared_ptr<DeclarationNode> &declaration,
+    const std::string &portName, const ASTNode &portValue,
+    std::vector<LangError> &errors) {
+  using T = typename Values::T;
+  T value{};
+  if (!Values::read(portValue, value)) {
+    return false;
+  }
+  auto limit = [&](const char *name, T &out) {
+    return Values::read(constrainDecl->getPropertyValue(name), out);
+  };
+  auto fail = [&]() {
+    reportConstraintFail(errors, declaration, portName, constrainDecl,
+                         portValue);
+  };
+  T bound{};
+  if (limit("maximum", bound) && value > bound) {
+    fail();
+  }
+  if (limit("minimum", bound) && value < bound) {
+    fail();
+  }
+  if (limit("exclusiveMaximum", bound) && value >= bound) {
+    fail();
+  }
+  if (limit("exclusiveMinimum", bound) && value <= bound) {
+    fail();
+  }
+  if (limit("multipleOf", bound) && bound > 0 &&
+      !Values::isMultiple(value, bound)) {
+    fail();
+  }
+  ASTNode allowedValues = constrainDecl->getPropertyValue("allowedValues");
+  if (allowedValues && allowedValues->getNodeType() == AST::List &&
+      !allowedValues->getChildren().empty()) {
+    bool match = false;
+    for (const auto &item : allowedValues->getChildren()) {
+      T itemValue{};
+      if (Values::read(item, itemValue) && Values::equal(itemValue, value)) {
+        match = true;
+        break;
+      }
+    }
+    if (!match) {
+      fail();
+    }
+  }
+  return true;
+}
+
+// Reports a ConstraintFail when a constrained numeric type's lower bound
+// (the tighter of minimum/exclusiveMinimum) is not below its upper bound
+// (the tighter of maximum/exclusiveMaximum). readValue(node, out) returns
+// false when the node is absent or not a number of the accepted kind.
+template <typename T, typename ReadValue>
+void checkBoundsOrder(const std::shared_ptr<DeclarationNode> &constrainDecl,
+                      const std::string &entityType, ReadValue readValue,
+                      std::vector<LangError> &errors) {
+  struct Bound {
+    bool present = false;
+    T value{};
+    bool exclusive = false;
+    ASTNode node = nullptr;
+  };
+  // An exclusive bound replaces the inclusive one only when it is tighter.
+  auto tighter = [&](const char *inclusiveName, const char *exclusiveName,
+                     bool isLower) {
+    Bound b;
+    ASTNode incNode = constrainDecl->getPropertyValue(inclusiveName);
+    if (readValue(incNode, b.value)) {
+      b.present = true;
+      b.node = incNode;
+    }
+    ASTNode exNode = constrainDecl->getPropertyValue(exclusiveName);
+    T exVal{};
+    if (readValue(exNode, exVal) &&
+        (!b.present || (isLower ? exVal > b.value : exVal < b.value))) {
+      b.present = true;
+      b.value = exVal;
+      b.exclusive = true;
+      b.node = exNode;
+    }
+    return b;
+  };
+  const Bound lo = tighter("minimum", "exclusiveMinimum", true);
+  const Bound hi = tighter("maximum", "exclusiveMaximum", false);
+  if (!lo.present || !hi.present) {
+    return;
+  }
+  const bool strict = lo.exclusive || hi.exclusive;
+  if (strict ? lo.value < hi.value : lo.value <= hi.value) {
+    return;
+  }
+  LangError error;
+  (hi.node ? hi.node : lo.node)->copyLocationTo(error);
+  error.type = LangError::ConstraintFail;
+  error.errorTokens.push_back(constrainDecl->getName().empty()
+                                  ? entityType
+                                  : constrainDecl->getName());
+  error.errorTokens.push_back("minimum/maximum");
+  error.errorTokens.push_back(
+      strict ? "minimum must be less than maximum when a bound is exclusive"
+             : "minimum must be less than or equal to maximum");
+  error.errorTokens.push_back(std::to_string(lo.value) +
+                              (strict ? " >= " : " > ") +
+                              std::to_string(hi.value));
+  errors.push_back(error);
+}
+
+// Every property of a call must be a port of what it calls.
+void checkCallPorts(FunctionNode &func,
+                    const std::shared_ptr<DeclarationNode> &declaration,
+                    const ScopeStack &scopeStack, ASTNode tree,
+                    std::vector<LangError> &errors) {
+  std::vector<std::string> validPorts =
+      ASTQuery::getModulePortNames(declaration, scopeStack, tree);
+  for (const auto &property : func.getProperties()) {
+    if (!contains(validPorts, property->getName())) {
+      LangError error;
+      error.type = LangError::InvalidPort;
+      error.lineNumber = func.getLine();
+      error.errorTokens.push_back(func.getName());
+      error.errorTokens.push_back(property->getName());
+      error.filename = func.getFilename();
+      errors.push_back(error);
+    }
+  }
+}
+
+// A constraint is a self-contained computation: the names it reads are looked
+// up only among the members of its callable, while its calls are looked up
+// like any other call, so they can come from the library.
+void validateConstraintNode(const ASTNode &node, const ScopeStack &members,
+                            const ScopeStack &scopeStack, ASTNode tree,
+                            const std::vector<std::string> &parentNamespace,
+                            const std::string &framework,
+                            std::vector<LangError> &errors) {
+  if (!node) {
+    return;
+  }
+  auto checkMember = [&](AST &named, const std::string &name) {
+    if (!ASTQuery::findDeclarationByName(name, members, nullptr,
+                                         named.getNamespaceList())) {
+      reportAt(errors, LangError::UndeclaredSymbol, node,
+               {writtenName(named, name)});
+    }
+  };
+  switch (node->getNodeType()) {
+  case AST::Entity: {
+    auto *entity = static_cast<EntityNode *>(node.get());
+    checkMember(*entity, entity->getName());
+    break;
+  }
+  case AST::Array: {
+    auto *array = static_cast<ArrayNode *>(node.get());
+    checkMember(*array, array->getName());
+    break;
+  }
+  case AST::MemberAccess: {
+    auto *member = static_cast<MemberAccessNode *>(node.get());
+    checkMember(*member, member->getEntity());
+    break;
+  }
+  case AST::Function: {
+    auto *func = static_cast<FunctionNode *>(node.get());
+    std::vector<std::string> namespaces = func->getNamespaceList();
+    namespaces.insert(namespaces.begin(), parentNamespace.begin(),
+                      parentNamespace.end());
+    auto declaration = ASTQuery::findDeclarationByName(
+        func->getName(), scopeStack, tree, namespaces, framework);
+    if (!declaration) {
+      declaration = ASTQuery::findTypeDeclarationByName(
+          func->getName(), scopeStack, tree, namespaces, framework);
+    }
+    if (!declaration) {
+      reportAt(errors, LangError::UndeclaredSymbol, node,
+               {writtenName(*func, func->getName())});
+    } else {
+      checkCallPorts(*func, declaration, scopeStack, tree, errors);
+    }
+    break;
+  }
+  default:
+    break;
+  }
+  for (const ASTNode &child : node->getChildren()) {
+    validateConstraintNode(child, members, scopeStack, tree, parentNamespace,
+                           framework, errors);
+  }
+}
+
+} // namespace
+
 ASTValidation::ASTValidation() {}
 
 ASTNode ASTValidation::getDefaultSchemaTree() {
@@ -579,217 +1034,108 @@ void ASTValidation::validateTypes(ASTNode node, std::vector<LangError> &errors,
   }
   processedNodes->insert(node.get());
 
+  // The entity of `entity.property`, looked up from the parent namespace
+  auto memberEntity =
+      [&](const std::shared_ptr<MemberAccessNode> &memberAccess)
+      -> std::shared_ptr<DeclarationNode> {
+    if (memberAccess->getEntity().empty() ||
+        memberAccess->getPropertyName().empty()) {
+      return nullptr;
+    }
+    std::vector<std::string> namespaces = memberAccess->getNamespaceList();
+    namespaces.insert(namespaces.begin(), parentNamespace.begin(),
+                      parentNamespace.end());
+    return ASTQuery::findDeclarationByName(memberAccess->getEntity(),
+                                           scopeStack, tree, namespaces,
+                                           currentFramework);
+  };
+  // Stream writes are only allowed to writeable properties
+  auto checkMemberWrite = [&](const ASTNode &dest) {
+    if (!dest || dest->getNodeType() != AST::MemberAccess) {
+      return;
+    }
+    auto memberAccess = std::static_pointer_cast<MemberAccessNode>(dest);
+    auto entityDecl = memberEntity(memberAccess);
+    if (entityDecl &&
+        !ASTQuery::isWriteableProperty(entityDecl,
+                                       memberAccess->getPropertyName(),
+                                       scopeStack, tree)) {
+      reportAt(errors, LangError::ReadOnlyPort, dest,
+               {entityDecl->getEntityType(), memberAccess->getPropertyName()});
+    }
+  };
+  // Every name (entity, array or call) is looked up the same way: from the
+  // parent namespace, in the current framework, then as a type.
+  auto findNamed = [&](AST &named, const std::string &name)
+      -> std::shared_ptr<DeclarationNode> {
+    std::vector<std::string> namespaces = named.getNamespaceList();
+    namespaces.insert(namespaces.begin(), parentNamespace.begin(),
+                      parentNamespace.end());
+    auto declaration = ASTQuery::findDeclarationByName(
+        name, scopeStack, tree, namespaces, currentFramework);
+    if (!declaration) {
+      declaration = ASTQuery::findTypeDeclarationByName(
+          name, scopeStack, tree, namespaces, currentFramework);
+    }
+    return declaration;
+  };
+  auto reportUndeclared = [&](const std::string &name) {
+    reportAt(errors, LangError::UndeclaredSymbol, node, {name});
+  };
+
   if (node->getNodeType() == AST::ArrayDeclaration ||
       node->getNodeType() == AST::Declaration) {
-    std::shared_ptr<DeclarationNode> decl =
-        std::static_pointer_cast<DeclarationNode>(node);
-    validateTypesForDeclaration(decl, scopeStack, errors, tree,
-                                currentFramework, processedNodes);
-
-    return; // Children have been processed with corect scopes.
+    validateTypesForDeclaration(std::static_pointer_cast<DeclarationNode>(node),
+                                scopeStack, errors, tree, currentFramework,
+                                processedNodes);
+    return; // Children have been processed with correct scopes.
   } else if (node->getNodeType() == AST::Stream) {
-    // Check stream write targets: only allow writes when writeable is on
-    auto checkWriteTarget = [&](ASTNode dest) {
-      if (!dest) {
-        return;
-      }
-      if (dest->getNodeType() == AST::MemberAccess) {
-        auto memberAccess = std::static_pointer_cast<MemberAccessNode>(dest);
-        std::string entityName = memberAccess->getEntity();
-        std::string propName = memberAccess->getPropertyName();
-        if (!entityName.empty() && !propName.empty()) {
-          std::vector<std::string> namespaces =
-              memberAccess->getNamespaceList();
-          namespaces.insert(namespaces.begin(), parentNamespace.begin(),
-                            parentNamespace.end());
-          auto entityDecl = ASTQuery::findDeclarationByName(
-              entityName, scopeStack, tree, namespaces, currentFramework);
-          if (entityDecl) {
-            if (!ASTQuery::isWriteableProperty(entityDecl, propName, scopeStack,
-                                               tree)) {
-              LangError error;
-              error.type = LangError::ReadOnlyPort;
-              dest->copyLocationTo(error);
-              error.errorTokens.push_back(entityDecl->getEntityType());
-              error.errorTokens.push_back(propName);
-              errors.push_back(error);
-            }
-          }
-        }
-      } else if (dest->getNodeType() == AST::List) {
-        for (const auto &elem : dest->getChildren()) {
-          if (elem && elem->getNodeType() == AST::MemberAccess) {
-            auto memberAccess =
-                std::static_pointer_cast<MemberAccessNode>(elem);
-            std::string entityName = memberAccess->getEntity();
-            std::string propName = memberAccess->getPropertyName();
-            if (!entityName.empty() && !propName.empty()) {
-              std::vector<std::string> namespaces =
-                  memberAccess->getNamespaceList();
-              namespaces.insert(namespaces.begin(), parentNamespace.begin(),
-                                parentNamespace.end());
-              auto entityDecl = ASTQuery::findDeclarationByName(
-                  entityName, scopeStack, tree, namespaces, currentFramework);
-              if (entityDecl) {
-                if (!ASTQuery::isWriteableProperty(entityDecl, propName,
-                                                   scopeStack, tree)) {
-                  LangError error;
-                  error.type = LangError::ReadOnlyPort;
-                  elem->copyLocationTo(error);
-                  error.errorTokens.push_back(entityDecl->getEntityType());
-                  error.errorTokens.push_back(propName);
-                  errors.push_back(error);
-                }
-              }
-            }
-          }
-        }
-      }
-    };
-
+    // Each write target is the left of the next stream section, or the end
     ASTNode cur = node;
     while (cur && cur->getNodeType() == AST::Stream) {
-      auto streamNode = std::static_pointer_cast<StreamNode>(cur);
-      auto right = streamNode->getRight();
-      if (right) {
-        if (right->getNodeType() == AST::Stream) {
-          checkWriteTarget(
-              std::static_pointer_cast<StreamNode>(right)->getLeft());
-        } else {
-          checkWriteTarget(right);
+      ASTNode right = std::static_pointer_cast<StreamNode>(cur)->getRight();
+      ASTNode dest = right && right->getNodeType() == AST::Stream
+                         ? std::static_pointer_cast<StreamNode>(right)->getLeft()
+                         : right;
+      if (dest && dest->getNodeType() == AST::List) {
+        for (const auto &elem : dest->getChildren()) {
+          checkMemberWrite(elem);
         }
+      } else {
+        checkMemberWrite(dest);
       }
       cur = right;
     }
   } else if (node->getNodeType() == AST::MemberAccess) {
     auto memberAccess = std::static_pointer_cast<MemberAccessNode>(node);
-    std::string entityName = memberAccess->getEntity();
-    std::string propName = memberAccess->getPropertyName();
-    if (!entityName.empty() && !propName.empty()) {
-      std::vector<std::string> namespaces = memberAccess->getNamespaceList();
-      namespaces.insert(namespaces.begin(), parentNamespace.begin(),
-                        parentNamespace.end());
-      auto entityDecl = ASTQuery::findDeclarationByName(
-          entityName, scopeStack, tree, namespaces, currentFramework);
-      if (entityDecl) {
-        if (!ASTQuery::isPublicProperty(entityDecl, propName, scopeStack,
-                                        tree)) {
-          LangError error;
-          error.type = LangError::PrivatePort;
-          node->copyLocationTo(error);
-          error.errorTokens.push_back(entityDecl->getEntityType());
-          error.errorTokens.push_back(propName);
-          errors.push_back(error);
-        }
-      }
+    auto entityDecl = memberEntity(memberAccess);
+    if (entityDecl &&
+        !ASTQuery::isPublicProperty(entityDecl, memberAccess->getPropertyName(),
+                                    scopeStack, tree)) {
+      reportAt(errors, LangError::PrivatePort, node,
+               {entityDecl->getEntityType(), memberAccess->getPropertyName()});
     }
-  } else if (node->getNodeType() == AST::List) {
-    // Children are checked automatically below
   } else if (node->getNodeType() == AST::Entity) {
     EntityNode *entity = static_cast<EntityNode *>(node.get());
-    std::string entityName = entity->getName();
-    std::vector<std::string> namespaces = entity->getNamespaceList();
-    namespaces.insert(namespaces.begin(), parentNamespace.begin(),
-                      parentNamespace.end());
-    std::shared_ptr<DeclarationNode> declaration =
-        ASTQuery::findDeclarationByName(entityName, scopeStack, tree,
-                                        namespaces, currentFramework);
-    if (!declaration) {
-      declaration = ASTQuery::findTypeDeclarationByName(
-          entityName, scopeStack, tree, namespaces, currentFramework);
-    }
-    if (!declaration) {
-      LangError error;
-      error.type = LangError::UndeclaredSymbol;
-      node->copyLocationTo(error);
-      //            error.errorTokens.push_back(entity->getName());
-      //            error.errorTokens.push_back(entity->getNamespace());
-      std::string entityName = "";
-      if (entity->getScopeLevels()) {
-        for (unsigned int i = 0; i < entity->getScopeLevels(); i++) {
-          entityName += entity->getScopeAt(i);
-          entityName += "::";
-        }
-      }
-      entityName += entity->getName();
-      error.errorTokens.push_back(entityName);
-      errors.push_back(error);
+    if (!findNamed(*entity, entity->getName())) {
+      reportUndeclared(writtenName(*entity, entity->getName()));
     }
   } else if (node->getNodeType() == AST::Array) {
     ArrayNode *arrayNode = static_cast<ArrayNode *>(node.get());
-    std::vector<std::string> namespaces = arrayNode->getNamespaceList();
-    namespaces.insert(namespaces.begin(), parentNamespace.begin(),
-                      parentNamespace.end());
-    std::shared_ptr<DeclarationNode> declaration =
-        ASTQuery::findDeclarationByName(arrayNode->getName(), scopeStack, tree,
-                                        namespaces);
-    if (!declaration) {
-      LangError error;
-      error.type = LangError::UndeclaredSymbol;
-      node->copyLocationTo(error);
-      //            error.errorTokens.push_back(arrayNode->getName());
-      //            error.errorTokens.push_back(arrayNode->getNamespace());
-      std::string arrayName = "";
-      if (arrayNode->getScopeLevels()) {
-        for (unsigned int i = 0; i < arrayNode->getScopeLevels(); i++) {
-          arrayName += arrayNode->getScopeAt(i);
-          arrayName += "::";
-        }
-      }
-      arrayName += arrayNode->getName();
-      error.errorTokens.push_back(arrayName);
-      errors.push_back(error);
+    if (!findNamed(*arrayNode, arrayNode->getName())) {
+      reportUndeclared(writtenName(*arrayNode, arrayNode->getName()));
     }
   } else if (node->getNodeType() == AST::Function) {
     FunctionNode *func = static_cast<FunctionNode *>(node.get());
-    std::shared_ptr<DeclarationNode> declaration =
-        ASTQuery::findDeclarationByName(func->getName(), scopeStack, tree,
-                                        func->getNamespaceList());
+    auto declaration = findNamed(*func, func->getName());
     if (!declaration) {
-      LangError error;
-      error.type = LangError::UndeclaredSymbol;
-      node->copyLocationTo(error);
-      //            error.errorTokens.push_back(func->getName());
-      //            error.errorTokens.push_back(func->getNamespace());
-      std::string funcName = "";
-      if (func->getScopeLevels()) {
-        for (unsigned int i = 0; i < func->getScopeLevels(); i++) {
-          funcName += func->getScopeAt(i);
-          funcName += "::";
-        }
-      }
-      funcName += func->getName();
-      error.errorTokens.push_back(funcName);
-      errors.push_back(error);
+      reportUndeclared(writtenName(*func, func->getName()));
     } else {
-      for (const auto &property : func->getProperties()) {
-        std::string propertyName = property->getName();
-        std::vector<std::string> validPorts =
-            ASTQuery::getModulePortNames(declaration, scopeStack, tree);
-        // TODO "domain" port is being allowed forcefully. Should this be
-        // specified in a different way?
-        if (/*propertyName.at(0) != '_' && propertyName != "domain" &&*/
-            std::find(validPorts.begin(), validPorts.end(), propertyName) ==
-            validPorts.end()) {
-          LangError error;
-          error.type = LangError::InvalidPort;
-          error.lineNumber = func->getLine();
-          error.errorTokens.push_back(func->getName());
-          error.errorTokens.push_back(propertyName);
-          error.filename = func->getFilename();
-          errors.push_back(error);
-        }
-      }
+      checkCallPorts(*func, declaration, scopeStack, tree, errors);
     }
   }
 
   for (const ASTNode &childNode : node->getChildren()) {
-    //    auto frameworkNode = childNode->getCompilerProperty("framework");
-    //    std::string frameworkName;
-    //    if (frameworkNode) {
-    //      frameworkName =
-    //          static_pointer_cast<ValueNode>(frameworkNode)->getStringValue();
-    //    }
     validateTypes(childNode, errors, scopeStack, tree, {}, currentFramework,
                   processedNodes);
   }
@@ -1003,611 +1349,263 @@ void ASTValidation::validateInheritance(
   }
 }
 
+// Checks the properties written in one declaration against its type.
+struct ASTValidation::PortCheck {
+  std::shared_ptr<DeclarationNode> decl;        // the declaration checked
+  std::shared_ptr<DeclarationNode> declaration; // its type
+  const std::string &blockType;
+  const ScopeStack &scopeStack;
+  ASTNode tree;
+  const std::string &currentFramework;
+  std::vector<LangError> &errors;
+
+  // Read only properties (writeable: off) are set by the compiler. Only
+  // defaults filled in by the compiler may be present.
+  void checkNotReadOnly(const std::shared_ptr<PropertyNode> &port,
+                        const std::vector<ASTNode> &typeProperties) const {
+    if (port->getCompilerProperty("defaultFilled")) {
+      return;
+    }
+    for (const auto &typeProperty : typeProperties) {
+      auto propertyDecl = std::static_pointer_cast<DeclarationNode>(typeProperty);
+      auto nameNode = propertyDecl->getPropertyValue("name");
+      auto writeableNode = propertyDecl->getPropertyValue("writeable");
+      if (nameNode && nameNode->getNodeType() == AST::String &&
+          std::static_pointer_cast<ValueNode>(nameNode)->getStringValue() ==
+              port->getName() &&
+          writeableNode && writeableNode->getNodeType() == AST::Switch &&
+          !std::static_pointer_cast<ValueNode>(writeableNode)
+               ->getSwitchValue()) {
+        reportAt(errors, LangError::ReadOnlyPort, port,
+                 {blockType, port->getName()});
+      }
+    }
+  }
+
+  void checkPort(const std::shared_ptr<PropertyNode> &port) const {
+    const std::string portName = port->getName();
+    std::vector<ASTNode> portTypesList = ASTQuery::getValidTypesForPort(
+        declaration, portName, scopeStack, tree);
+    if (portTypesList.empty()) {
+      reportAt(errors, LangError::InvalidPort, port, {blockType, portName});
+      return;
+    }
+    ASTNode portValue = port->getValue();
+    if (!portValue) {
+      return;
+    }
+    std::vector<std::string> validTypeNames = getValidTypeNames(
+        portTypesList, scopeStack, tree, {}, currentFramework);
+    bool portExpectsList = portExpectsListType(portTypesList);
+    bool valueIsCollection = isCollectionNode(
+        portValue, scopeStack, tree, decl->getNamespaceList(), currentFramework);
+    if (contains(validTypeNames, "_Entity") &&
+        portValue->getNodeType() == AST::Entity) {
+      valueIsCollection = false;
+    }
+    bool isArrayOrGenerator = decl->getNodeType() == AST::ArrayDeclaration ||
+                              ASTQuery::isGenerator(decl);
+    if (isArrayOrGenerator && !portExpectsList &&
+        portValue->getNodeType() == AST::List) {
+      // One value per element of the array
+      checkArrayInitList(portName, portValue, portTypesList, validTypeNames);
+      return;
+    }
+
+    bool allowsCollection = portExpectsList || contains(validTypeNames, "_List");
+    bool allowsScalar = false;
+    for (const auto &typeName : validTypeNames) {
+      allowsScalar |= typeName != "_List";
+    }
+    if (valueIsCollection && !allowsCollection) {
+      reportInvalidPortType(errors, port,
+                            {blockType, portName, "_List",
+                             joinNames(validTypeNames)});
+    } else if (!valueIsCollection && !allowsScalar) {
+      reportInvalidPortType(
+          errors, port,
+          {blockType, portName,
+           getTypeName(portValue, scopeStack, tree, {}, currentFramework),
+           "_List"});
+    } else if (valueIsCollection) {
+      for (const auto &validType : portTypesList) {
+        if (validType->getNodeType() == AST::Declaration) {
+          auto constrainDecl = std::static_pointer_cast<DeclarationNode>(validType);
+          if (constrainDecl->getEntityType() == "constrainedList") {
+            validateConstrainedList(constrainDecl, declaration, portName,
+                                    portValue, errors, scopeStack, tree, {},
+                                    currentFramework);
+          }
+        }
+      }
+    } else {
+      checkScalarConstraints(portTypesList, portName, portValue);
+      if (!typeAllowed(portValue, validTypeNames)) {
+        reportInvalidPortType(errors, port,
+                              {blockType, portName, displayType(portValue),
+                               joinNames(validTypeNames)});
+      }
+    }
+  }
+
+  void checkArrayInitList(const std::string &portName, const ASTNode &portValue,
+                          const std::vector<ASTNode> &portTypesList,
+                          const std::vector<std::string> &validTypeNames) const {
+    int declaredSize =
+        ASTQuery::getEntityDeclaredSize(decl, scopeStack, tree, nullptr);
+    if (declaredSize > 0 &&
+        static_cast<int>(portValue->getChildren().size()) != declaredSize) {
+      reportAt(errors, LangError::ArraySizeMismatch, portValue, {});
+    }
+    for (const auto &elem : portValue->getChildren()) {
+      checkScalarConstraints(portTypesList, portName, elem);
+      if (!typeAllowed(elem, validTypeNames)) {
+        reportInvalidPortType(
+            errors, elem,
+            {blockType, portName,
+             getTypeName(elem, scopeStack, tree, {}, currentFramework),
+             joinNames(validTypeNames)});
+      }
+    }
+  }
+
+  // The constraints of constrainedInt, Real, String and Entity types
+  void checkScalarConstraints(const std::vector<ASTNode> &portTypesList,
+                              const std::string &portName,
+                              const ASTNode &value) const {
+    for (const auto &validType : portTypesList) {
+      if (validType->getNodeType() != AST::Declaration) {
+        continue;
+      }
+      auto constrainDecl = std::static_pointer_cast<DeclarationNode>(validType);
+      const std::string constraintType = constrainDecl->getEntityType();
+      if (constraintType == "constrainedInt") {
+        validateConstrainedInt(constrainDecl, declaration, portName, value,
+                               errors);
+      } else if (constraintType == "constrainedReal") {
+        validateConstrainedReal(constrainDecl, declaration, portName, value,
+                                errors);
+      } else if (constraintType == "constrainedString") {
+        validateConstrainedString(constrainDecl, declaration, portName, value,
+                                  errors);
+      } else if (constraintType == "constrainedEntity") {
+        validateConstrainedEntity(constrainDecl, declaration, portName, value,
+                                  errors, scopeStack, tree,
+                                  decl->getNamespaceList(), currentFramework);
+      }
+    }
+  }
+
+  bool typeAllowed(const ASTNode &value,
+                   const std::vector<std::string> &validTypeNames) const {
+    return contains(validTypeNames, "_Any") ||
+           matchesAllowedType(value, validTypeNames, scopeStack, tree, {},
+                              currentFramework);
+  }
+
+  // How a value is named in an error. A named constant is reported by its
+  // name, which says more than its type when the property expects a group
+  // of constants.
+  std::string displayType(const ASTNode &portValue) const {
+    ASTNode origin = portValue->getCompilerProperty("resolvedFrom");
+    if (origin && origin->getNodeType() == AST::Declaration &&
+        std::static_pointer_cast<DeclarationNode>(origin)->getEntityType() ==
+            "constant") {
+      return std::static_pointer_cast<DeclarationNode>(origin)->getName();
+    }
+    if (portValue->getNodeType() == AST::Entity) {
+      auto constDecl = ASTQuery::findDeclarationForNode(portValue, scopeStack,
+                                                        tree, currentFramework);
+      if (constDecl && constDecl->getEntityType() == "constant") {
+        return constDecl->getName();
+      }
+    }
+    std::string actualType =
+        getTypeName(portValue, scopeStack, tree, {}, currentFramework);
+    return actualType.empty() ? ASTQuery::getNodeName(portValue) : actualType;
+  }
+};
+
 void ASTValidation::validateTypesForDeclaration(
     std::shared_ptr<DeclarationNode> decl, ScopeStack scopeStack,
     std::vector<LangError> &errors, ASTNode tree, std::string currentFramework,
     std::set<const void *> *processedNodes) {
-  auto blockType = decl->getEntityType();
+  const std::string blockType = decl->getEntityType();
   if (blockType == "constrainedInt" || blockType == "constrainedReal") {
     validateConstraintGuards(decl, errors);
   }
 
-  auto frameworkNode = decl->getCompilerProperty("framework");
-  std::string frameworkName;
-  if (frameworkNode) {
-    frameworkName =
-        std::static_pointer_cast<ValueNode>(frameworkNode)->getStringValue();
-  }
+  const std::string frameworkName = frameworkOf(decl);
   std::shared_ptr<DeclarationNode> declaration =
       ASTQuery::findTypeDeclaration(decl, scopeStack, tree, frameworkName);
-  if (!declaration) { // Check if node type exists
-    LangError error;  // Not a valid type, then error
-    error.type = LangError::UnknownType;
-    decl->copyLocationTo(error);
-    error.errorTokens.push_back(decl->getEntityType());
-    errors.push_back(error);
+  if (!declaration) {
+    reportAt(errors, LangError::UnknownType, decl, {blockType});
   } else {
-    // Validate port names and types
-    std::vector<std::shared_ptr<PropertyNode>> ports = decl->getProperties();
-    std::vector<ASTNode> blocks = ASTQuery::getModuleEntities(decl);
-    scopeStack.push_back({decl, blocks});
+    scopeStack.push_back({decl, ASTQuery::getModuleEntities(decl)});
     // Set by the resolver when a block is written by a module whose output
     // type comes from its output port, so its type can't be resolved.
     auto unresolvedType = decl->getCompilerProperty("unresolvedType");
     if (unresolvedType && unresolvedType->getNodeType() == AST::String) {
-      LangError error;
-      error.type = LangError::UnresolvedType;
-      decl->copyLocationTo(error);
-      error.errorTokens.push_back(decl->getName());
-      error.errorTokens.push_back(
-          std::static_pointer_cast<ValueNode>(unresolvedType)
-              ->getStringValue());
-      errors.push_back(error);
+      reportAt(errors, LangError::UnresolvedType, decl,
+               {decl->getName(), std::static_pointer_cast<ValueNode>(unresolvedType)
+                                     ->getStringValue()});
     }
     auto typeProperties =
         ASTQuery::getPortsForTypeEntity(declaration, scopeStack, tree);
-    auto inheritsProp = decl->getPropertyValue("inherits");
-    if (inheritsProp) {
+    if (decl->getPropertyValue("inherits")) {
       validateInheritance(decl, scopeStack, errors, tree, currentFramework);
     }
-    for (const auto &port : ports) {
-      std::string portName = port->getName();
-      // Read only properties (writeable: off) are set by the compiler. Only
-      // defaults filled in by the compiler may be present.
-      if (!port->getCompilerProperty("defaultFilled")) {
-        for (const auto &typeProperty : typeProperties) {
-          auto typePropertyDecl =
-              std::static_pointer_cast<DeclarationNode>(typeProperty);
-          auto nameNode = typePropertyDecl->getPropertyValue("name");
-          auto writeableNode = typePropertyDecl->getPropertyValue("writeable");
-          if (nameNode && nameNode->getNodeType() == AST::String &&
-              std::static_pointer_cast<ValueNode>(nameNode)->getStringValue() ==
-                  portName &&
-              writeableNode && writeableNode->getNodeType() == AST::Switch &&
-              !std::static_pointer_cast<ValueNode>(writeableNode)
-                   ->getSwitchValue()) {
-            LangError error;
-            error.type = LangError::ReadOnlyPort;
-            port->copyLocationTo(error);
-            error.errorTokens.push_back(blockType);
-            error.errorTokens.push_back(portName);
-            errors.push_back(error);
-          }
-        }
-      }
-      // Check if portname is valid
-      std::vector<ASTNode> portTypesList = ASTQuery::getValidTypesForPort(
-          declaration, portName, scopeStack, tree);
-      if (portTypesList.size() == 0) {
-        LangError error;
-        error.type = LangError::InvalidPort;
-        port->copyLocationTo(error);
-        error.errorTokens.push_back(blockType);
-        error.errorTokens.push_back(portName);
-        errors.push_back(error);
-      } else {
-        // Then check type passed to port is valid
-        ASTNode portValue = port->getValue();
-
-        if (portValue) {
-          std::vector<std::string> validTypeNames = getValidTypeNames(
-              portTypesList, scopeStack, tree, {}, currentFramework);
-          bool allowsBlock =
-              std::find(validTypeNames.begin(), validTypeNames.end(),
-                        "_Entity") != validTypeNames.end();
-
-          bool portExpectsList = portExpectsListType(portTypesList);
-          bool valueIsCollection =
-              isCollectionNode(portValue, scopeStack, tree,
-                               decl->getNamespaceList(), currentFramework);
-
-          if (allowsBlock && portValue->getNodeType() == AST::Entity) {
-            valueIsCollection = false;
-          }
-
-          bool isArrayOrGenerator =
-              (decl->getNodeType() == AST::ArrayDeclaration ||
-               ASTQuery::isGenerator(decl));
-
-          bool isArrayInitList = (isArrayOrGenerator && !portExpectsList &&
-                                  portValue->getNodeType() == AST::List);
-
-          if (isArrayInitList) {
-            std::string validTypesList;
-            for (const auto &type : validTypeNames) {
-              validTypesList += type + ",";
-            }
-            if (validTypesList.size() > 0) {
-              validTypesList =
-                  validTypesList.substr(0, validTypesList.size() - 1);
-            }
-
-            int declaredSize = ASTQuery::getEntityDeclaredSize(decl, scopeStack,
-                                                               tree, nullptr);
-            if (declaredSize > 0 &&
-                static_cast<int>(portValue->getChildren().size()) !=
-                    declaredSize) {
-              LangError error;
-              error.type = LangError::ArraySizeMismatch;
-              portValue->copyLocationTo(error);
-              errors.push_back(error);
-            }
-
-            for (const auto &elem : portValue->getChildren()) {
-              // 1. Validate scalar constraints on element (int, real, string,
-              // entity)
-              for (const auto &validType : portTypesList) {
-                if (validType->getNodeType() == AST::Declaration) {
-                  auto constrainDecl =
-                      std::static_pointer_cast<DeclarationNode>(validType);
-
-                  if (constrainDecl->getEntityType() == "constrainedInt") {
-                    validateConstrainedInt(constrainDecl, declaration, portName,
-                                           elem, errors);
-                  }
-                  if (constrainDecl->getEntityType() == "constrainedReal") {
-                    validateConstrainedReal(constrainDecl, declaration,
-                                            portName, elem, errors);
-                  }
-                  if (constrainDecl->getEntityType() == "constrainedString") {
-                    validateConstrainedString(constrainDecl, declaration,
-                                              portName, elem, errors);
-                  }
-                  if (constrainDecl->getEntityType() == "constrainedEntity") {
-                    validateConstrainedEntity(
-                        constrainDecl, declaration, portName, elem, errors,
-                        scopeStack, tree, decl->getNamespaceList(),
-                        currentFramework);
-                  }
-                }
-              }
-
-              // 2. Validate scalar type of element
-              bool elemValid = false;
-              if (std::find(validTypeNames.begin(), validTypeNames.end(),
-                            "_Any") != validTypeNames.end()) {
-                elemValid = true;
-              } else {
-                elemValid = matchesAllowedType(elem, validTypeNames, scopeStack,
-                                               tree, {}, currentFramework);
-              }
-
-              if (!elemValid) {
-                LangError error;
-                error.type = LangError::InvalidPortType;
-                error.lineNumber = elem->getLine();
-                error.errorTokens.push_back(blockType);
-                error.errorTokens.push_back(portName);
-                error.errorTokens.push_back(
-                    getTypeName(elem, scopeStack, tree, {}, currentFramework));
-                error.errorTokens.push_back(validTypesList);
-                error.filename = elem->getFilename();
-                errors.push_back(error);
-              }
-            }
-          } else {
-            bool allowsCollection =
-                portExpectsList ||
-                (std::find(validTypeNames.begin(), validTypeNames.end(),
-                           "_List") != validTypeNames.end());
-            bool allowsScalar = false;
-            for (const auto &tn : validTypeNames) {
-              if (tn != "_List") {
-                allowsScalar = true;
-                break;
-              }
-            }
-
-            if (valueIsCollection && !allowsCollection) {
-              // Port only allows scalar, but received a collection
-              LangError error;
-              error.type = LangError::InvalidPortType;
-              error.lineNumber = port->getLine();
-              error.errorTokens.push_back(blockType);
-              error.errorTokens.push_back(portName);
-              error.errorTokens.push_back("_List");
-              std::string validTypesList;
-              for (const auto &type : validTypeNames) {
-                validTypesList += type + ",";
-              }
-              if (validTypesList.size() > 0) {
-                validTypesList =
-                    validTypesList.substr(0, validTypesList.size() - 1);
-              }
-              error.errorTokens.push_back(validTypesList);
-              error.filename = port->getFilename();
-              errors.push_back(error);
-            } else if (!valueIsCollection && !allowsScalar) {
-              // Port only allows collection, but received a scalar
-              LangError error;
-              error.type = LangError::InvalidPortType;
-              error.lineNumber = port->getLine();
-              error.errorTokens.push_back(blockType);
-              error.errorTokens.push_back(portName);
-              error.errorTokens.push_back(getTypeName(
-                  portValue, scopeStack, tree, {}, currentFramework));
-              error.errorTokens.push_back("_List");
-              error.filename = port->getFilename();
-              errors.push_back(error);
-            } else if (valueIsCollection) {
-              // Valid collection! Validate list constraints
-              for (const auto &validType : portTypesList) {
-                if (validType->getNodeType() == AST::Declaration) {
-                  auto constrainDecl =
-                      std::static_pointer_cast<DeclarationNode>(validType);
-                  if (constrainDecl->getEntityType() == "constrainedList") {
-                    validateConstrainedList(
-                        constrainDecl, declaration, portName, portValue, errors,
-                        scopeStack, tree, {}, currentFramework);
-                  }
-                }
-              }
-            } else {
-              // Both agree it's a scalar.
-              // 1. Validate scalar constraints (int, real, string)
-              for (const auto &validType : portTypesList) {
-                if (validType->getNodeType() == AST::Declaration) {
-                  auto constrainDecl =
-                      std::static_pointer_cast<DeclarationNode>(validType);
-
-                  if (constrainDecl->getEntityType() == "constrainedInt") {
-                    validateConstrainedInt(constrainDecl, declaration, portName,
-                                           portValue, errors);
-                  }
-                  if (constrainDecl->getEntityType() == "constrainedReal") {
-                    validateConstrainedReal(constrainDecl, declaration,
-                                            portName, portValue, errors);
-                  }
-                  if (constrainDecl->getEntityType() == "constrainedString") {
-                    validateConstrainedString(constrainDecl, declaration,
-                                              portName, portValue, errors);
-                  }
-                  if (constrainDecl->getEntityType() == "constrainedEntity") {
-                    validateConstrainedEntity(
-                        constrainDecl, declaration, portName, portValue, errors,
-                        scopeStack, tree, decl->getNamespaceList(),
-                        currentFramework);
-                  }
-                }
-              }
-
-              // 2. Validate scalar type names
-              bool typeIsValid = false;
-              std::string actualType = getTypeName(portValue, scopeStack, tree,
-                                                   {}, currentFramework);
-              if (actualType.empty()) {
-                actualType = ASTQuery::getNodeName(portValue);
-              }
-              // A named constant is reported by its name, which says more
-              // than its type when the property expects a group of constants.
-              {
-                ASTNode origin = portValue->getCompilerProperty("resolvedFrom");
-                if (origin && origin->getNodeType() == AST::Declaration &&
-                    std::static_pointer_cast<DeclarationNode>(origin)
-                            ->getEntityType() == "constant") {
-                  actualType =
-                      std::static_pointer_cast<DeclarationNode>(origin)
-                          ->getName();
-                } else if (portValue->getNodeType() == AST::Entity) {
-                  auto constDecl = ASTQuery::findDeclarationForNode(
-                      portValue, scopeStack, tree, currentFramework);
-                  if (constDecl && constDecl->getEntityType() == "constant") {
-                    actualType = constDecl->getName();
-                  }
-                }
-              }
-
-              if (std::find(validTypeNames.begin(), validTypeNames.end(),
-                            "_Any") != validTypeNames.end()) {
-                typeIsValid = true;
-              } else {
-                typeIsValid =
-                    matchesAllowedType(portValue, validTypeNames, scopeStack,
-                                       tree, {}, currentFramework);
-              }
-
-              if (!typeIsValid) {
-                LangError error;
-                error.type = LangError::InvalidPortType;
-                error.lineNumber = port->getLine();
-                error.errorTokens.push_back(blockType);
-                error.errorTokens.push_back(portName);
-                error.errorTokens.push_back(actualType);
-                std::string validTypesList;
-                for (const auto &type : validTypeNames) {
-                  validTypesList += type + ",";
-                }
-                if (validTypesList.size() > 0) {
-                  validTypesList =
-                      validTypesList.substr(0, validTypesList.size() - 1);
-                }
-                error.errorTokens.push_back(validTypesList);
-                error.filename = port->getFilename();
-                errors.push_back(error);
-              }
-            }
-          }
-        }
-      }
+    PortCheck check{decl,       declaration, blockType,       scopeStack,
+                    tree,       currentFramework, errors};
+    for (const auto &port : decl->getProperties()) {
+      check.checkNotReadOnly(port, typeProperties);
+      check.checkPort(port);
     }
   }
-  std::vector<ASTNode> subScope = ASTQuery::getModuleEntities(decl);
-  if (decl->getPropertyValue("ports")) {
-    for (const ASTNode &port : decl->getPropertyValue("ports")->getChildren()) {
-      subScope.push_back(port);
-    }
-  }
-  scopeStack.push_back({decl, subScope});
 
-  frameworkNode = decl->getCompilerProperty("framework");
-  if (frameworkNode) {
-    frameworkName =
-        std::static_pointer_cast<ValueNode>(frameworkNode)->getStringValue();
-  }
+  const std::vector<ASTNode> members = ASTQuery::getCallableMembers(decl);
+  scopeStack.push_back({decl, members});
+
   // For ArrayDeclarations in particular, we need to ignore the array when
   // declaring types. The inner array has no scope set, and trying to find
   // it will fail if the declaration is scoped....
   for (const auto &property : decl->getProperties()) {
-    if (property->getName() != "constraints") {
-      // Ignore constraints streams as they play by different rules
-      std::vector<LangError> internalErrors;
-      validateTypes(property->getValue(), internalErrors, scopeStack, tree,
-                    decl->getNamespaceList(), frameworkName, processedNodes);
-      errors.insert(errors.end(), internalErrors.begin(), internalErrors.end());
+    if (property->getName() == "constraints") {
+      // Constraints are validated like any other property, but only see the
+      // members of the callable: any other name is undeclared there.
+      validateConstraintNode(property->getValue(), {{decl, members}},
+                             scopeStack, tree, decl->getNamespaceList(),
+                             frameworkName, errors);
+      continue;
     }
+    std::vector<LangError> internalErrors;
+    validateTypes(property->getValue(), internalErrors, scopeStack, tree,
+                  decl->getNamespaceList(), frameworkName, processedNodes);
+    errors.insert(errors.end(), internalErrors.begin(), internalErrors.end());
   }
 }
 
 void ASTValidation::validateConstraintGuards(
     std::shared_ptr<DeclarationNode> constrainDecl,
     std::vector<LangError> &errors) {
-  if (!constrainDecl) {
-    return;
-  }
-  if (constrainDecl->getCompilerProperty("guardsValidated")) {
+  if (!constrainDecl || constrainDecl->getCompilerProperty("guardsValidated")) {
     return;
   }
   constrainDecl->setCompilerProperty(
       "guardsValidated", std::make_shared<ValueNode>(true, __FILE__, __LINE__));
 
-  const std::string &entityType = constrainDecl->getEntityType();
-
+  const std::string entityType = constrainDecl->getEntityType();
   if (entityType == "constrainedInt") {
-    // 1. multipleOf > 0
-    if (auto multNode = constrainDecl->getPropertyValue("multipleOf")) {
-      if (multNode->getNodeType() == AST::Int) {
-        int64_t val =
-            std::static_pointer_cast<ValueNode>(multNode)->getIntValue();
-        if (val <= 0) {
-          LangError error;
-          multNode->copyLocationTo(error);
-          error.type = LangError::ConstraintFail;
-          error.errorTokens.push_back(constrainDecl->getName().empty()
-                                          ? entityType
-                                          : constrainDecl->getName());
-          error.errorTokens.push_back("multipleOf");
-          error.errorTokens.push_back("multipleOf must be greater than 0");
-          error.errorTokens.push_back(std::to_string(val));
-          errors.push_back(error);
-        }
-      }
-    }
-
-    // 2. min <= max
-    auto minNode = constrainDecl->getPropertyValue("minimum");
-    auto exMinNode = constrainDecl->getPropertyValue("exclusiveMinimum");
-    auto maxNode = constrainDecl->getPropertyValue("maximum");
-    auto exMaxNode = constrainDecl->getPropertyValue("exclusiveMaximum");
-
-    bool hasMin = false;
-    int64_t minVal = 0;
-    bool isMinExclusive = false;
-    ASTNode minErrNode = nullptr;
-
-    if (minNode && minNode->getNodeType() == AST::Int) {
-      hasMin = true;
-      minVal = std::static_pointer_cast<ValueNode>(minNode)->getIntValue();
-      isMinExclusive = false;
-      minErrNode = minNode;
-    }
-    if (exMinNode && exMinNode->getNodeType() == AST::Int) {
-      int64_t exVal =
-          std::static_pointer_cast<ValueNode>(exMinNode)->getIntValue();
-      if (!hasMin || exVal > minVal) {
-        hasMin = true;
-        minVal = exVal;
-        isMinExclusive = true;
-        minErrNode = exMinNode;
-      }
-    }
-
-    bool hasMax = false;
-    int64_t maxVal = 0;
-    bool isMaxExclusive = false;
-    ASTNode maxErrNode = nullptr;
-
-    if (maxNode && maxNode->getNodeType() == AST::Int) {
-      hasMax = true;
-      maxVal = std::static_pointer_cast<ValueNode>(maxNode)->getIntValue();
-      isMaxExclusive = false;
-      maxErrNode = maxNode;
-    }
-    if (exMaxNode && exMaxNode->getNodeType() == AST::Int) {
-      int64_t exVal =
-          std::static_pointer_cast<ValueNode>(exMaxNode)->getIntValue();
-      if (!hasMax || exVal < maxVal) {
-        hasMax = true;
-        maxVal = exVal;
-        isMaxExclusive = true;
-        maxErrNode = exMaxNode;
-      }
-    }
-
-    if (hasMin && hasMax) {
-      bool invalid = false;
-      if (!isMinExclusive && !isMaxExclusive) {
-        invalid = (minVal > maxVal);
-      } else {
-        invalid = (minVal >= maxVal);
-      }
-      if (invalid) {
-        LangError error;
-        (maxErrNode ? maxErrNode : minErrNode)->copyLocationTo(error);
-        error.type = LangError::ConstraintFail;
-        error.errorTokens.push_back(constrainDecl->getName().empty()
-                                        ? entityType
-                                        : constrainDecl->getName());
-        error.errorTokens.push_back("minimum/maximum");
-        error.errorTokens.push_back(
-            "minimum must be less than or equal to maximum");
-        error.errorTokens.push_back(std::to_string(minVal) + " > " +
-                                    std::to_string(maxVal));
-        errors.push_back(error);
-      }
-    }
+    checkPositiveMultipleOf<int64_t>(constrainDecl, entityType, readInt, errors);
+    checkBoundsOrder<int64_t>(constrainDecl, entityType, readInt, errors);
   } else if (entityType == "constrainedReal") {
-    // 1. multipleOf > 0
-    if (auto multNode = constrainDecl->getPropertyValue("multipleOf")) {
-      if (multNode->getNodeType() == AST::Int ||
-          multNode->getNodeType() == AST::Real) {
-        double val = std::static_pointer_cast<ValueNode>(multNode)->toReal();
-        if (val <= 0.0) {
-          LangError error;
-          multNode->copyLocationTo(error);
-          error.type = LangError::ConstraintFail;
-          error.errorTokens.push_back(constrainDecl->getName().empty()
-                                          ? entityType
-                                          : constrainDecl->getName());
-          error.errorTokens.push_back("multipleOf");
-          error.errorTokens.push_back("multipleOf must be greater than 0");
-          error.errorTokens.push_back(std::to_string(val));
-          errors.push_back(error);
-        }
-      }
-    }
-
-    // 2. min <= max
-    auto minNode = constrainDecl->getPropertyValue("minimum");
-    auto exMinNode = constrainDecl->getPropertyValue("exclusiveMinimum");
-    auto maxNode = constrainDecl->getPropertyValue("maximum");
-    auto exMaxNode = constrainDecl->getPropertyValue("exclusiveMaximum");
-
-    bool hasMin = false;
-    double minVal = 0.0;
-    bool isMinExclusive = false;
-    ASTNode minErrNode = nullptr;
-
-    if (minNode && (minNode->getNodeType() == AST::Int ||
-                    minNode->getNodeType() == AST::Real)) {
-      hasMin = true;
-      minVal = std::static_pointer_cast<ValueNode>(minNode)->toReal();
-      isMinExclusive = false;
-      minErrNode = minNode;
-    }
-    if (exMinNode && (exMinNode->getNodeType() == AST::Int ||
-                      exMinNode->getNodeType() == AST::Real)) {
-      double exVal = std::static_pointer_cast<ValueNode>(exMinNode)->toReal();
-      if (!hasMin || exVal > minVal) {
-        hasMin = true;
-        minVal = exVal;
-        isMinExclusive = true;
-        minErrNode = exMinNode;
-      }
-    }
-
-    bool hasMax = false;
-    double maxVal = 0.0;
-    bool isMaxExclusive = false;
-    ASTNode maxErrNode = nullptr;
-
-    if (maxNode && (maxNode->getNodeType() == AST::Int ||
-                    maxNode->getNodeType() == AST::Real)) {
-      hasMax = true;
-      maxVal = std::static_pointer_cast<ValueNode>(maxNode)->toReal();
-      isMaxExclusive = false;
-      maxErrNode = maxNode;
-    }
-    if (exMaxNode && (exMaxNode->getNodeType() == AST::Int ||
-                      exMaxNode->getNodeType() == AST::Real)) {
-      double exVal = std::static_pointer_cast<ValueNode>(exMaxNode)->toReal();
-      if (!hasMax || exVal < maxVal) {
-        hasMax = true;
-        maxVal = exVal;
-        isMaxExclusive = true;
-        maxErrNode = exMaxNode;
-      }
-    }
-
-    if (hasMin && hasMax) {
-      bool invalid = false;
-      if (!isMinExclusive && !isMaxExclusive) {
-        invalid = (minVal > maxVal);
-      } else {
-        invalid = (minVal >= maxVal);
-      }
-      if (invalid) {
-        LangError error;
-        (maxErrNode ? maxErrNode : minErrNode)->copyLocationTo(error);
-        error.type = LangError::ConstraintFail;
-        error.errorTokens.push_back(constrainDecl->getName().empty()
-                                        ? entityType
-                                        : constrainDecl->getName());
-        error.errorTokens.push_back("minimum/maximum");
-        error.errorTokens.push_back(
-            "minimum must be less than or equal to maximum");
-        error.errorTokens.push_back(std::to_string(minVal) + " > " +
-                                    std::to_string(maxVal));
-        errors.push_back(error);
-      }
-    }
+    checkPositiveMultipleOf<double>(constrainDecl, entityType, readNumber,
+                                    errors);
+    checkBoundsOrder<double>(constrainDecl, entityType, readNumber, errors);
   } else if (entityType == "constrainedList") {
-    auto minItemsNode = constrainDecl->getPropertyValue("minItems");
-    auto maxItemsNode = constrainDecl->getPropertyValue("maxItems");
-    if (minItemsNode && minItemsNode->getNodeType() == AST::Int &&
-        maxItemsNode && maxItemsNode->getNodeType() == AST::Int) {
-      int64_t minVal =
-          std::static_pointer_cast<ValueNode>(minItemsNode)->getIntValue();
-      int64_t maxVal =
-          std::static_pointer_cast<ValueNode>(maxItemsNode)->getIntValue();
-      if (minVal > maxVal) {
-        LangError error;
-        maxItemsNode->copyLocationTo(error);
-        error.type = LangError::ConstraintFail;
-        error.errorTokens.push_back(constrainDecl->getName().empty()
-                                        ? entityType
-                                        : constrainDecl->getName());
-        error.errorTokens.push_back("minItems/maxItems");
-        error.errorTokens.push_back(
-            "minItems must be less than or equal to maxItems");
-        error.errorTokens.push_back(std::to_string(minVal) + " > " +
-                                    std::to_string(maxVal));
-        errors.push_back(error);
-      }
-    }
-
-    auto minContainsNode = constrainDecl->getPropertyValue("minContains");
-    auto maxContainsNode = constrainDecl->getPropertyValue("maxContains");
-    if (minContainsNode && minContainsNode->getNodeType() == AST::Int &&
-        maxContainsNode && maxContainsNode->getNodeType() == AST::Int) {
-      int64_t minVal =
-          std::static_pointer_cast<ValueNode>(minContainsNode)->getIntValue();
-      int64_t maxVal =
-          std::static_pointer_cast<ValueNode>(maxContainsNode)->getIntValue();
-      if (minVal > maxVal) {
-        LangError error;
-        maxContainsNode->copyLocationTo(error);
-        error.type = LangError::ConstraintFail;
-        error.errorTokens.push_back(constrainDecl->getName().empty()
-                                        ? entityType
-                                        : constrainDecl->getName());
-        error.errorTokens.push_back("minContains/maxContains");
-        error.errorTokens.push_back(
-            "minContains must be less than or equal to maxContains");
-        error.errorTokens.push_back(std::to_string(minVal) + " > " +
-                                    std::to_string(maxVal));
-        errors.push_back(error);
-      }
-    }
+    checkCountOrder(constrainDecl, entityType, "minItems", "maxItems", errors);
+    checkCountOrder(constrainDecl, entityType, "minContains", "maxContains",
+                    errors);
   }
 }
 
@@ -1616,119 +1614,8 @@ void ASTValidation::validateConstrainedInt(
     std::shared_ptr<DeclarationNode> declaration, std::string portName,
     ASTNode portValue, std::vector<LangError> &errors) {
   validateConstraintGuards(constrainDecl, errors);
-
-  if (portValue->getNodeType() == AST::Int) {
-    auto codeValue =
-        std::static_pointer_cast<ValueNode>(portValue)->getIntValue();
-    if (auto maximumNode = constrainDecl->getPropertyValue("maximum")) {
-      if (maximumNode->getNodeType() == AST::Int) {
-        auto value =
-            std::static_pointer_cast<ValueNode>(maximumNode)->getIntValue();
-        if (codeValue > value) {
-          LangError error;
-          portValue->copyLocationTo(error);
-          error.type = LangError::ConstraintFail;
-          error.errorTokens.push_back(declaration->getEntityType());
-          error.errorTokens.push_back(portName);
-          error.errorTokens.push_back(AST::toText(constrainDecl));
-          error.errorTokens.push_back(AST::toText(portValue));
-          errors.push_back(error);
-        }
-      }
-    }
-    if (auto minimumNode = constrainDecl->getPropertyValue("minimum")) {
-      if (minimumNode->getNodeType() == AST::Int) {
-        auto value =
-            std::static_pointer_cast<ValueNode>(minimumNode)->getIntValue();
-        if (codeValue < value) {
-          LangError error;
-          portValue->copyLocationTo(error);
-          error.type = LangError::ConstraintFail;
-          error.errorTokens.push_back(declaration->getEntityType());
-          error.errorTokens.push_back(portName);
-          error.errorTokens.push_back(AST::toText(constrainDecl));
-          error.errorTokens.push_back(AST::toText(portValue));
-          errors.push_back(error);
-        }
-      }
-    }
-    if (auto exMaximumNode =
-            constrainDecl->getPropertyValue("exclusiveMaximum")) {
-      if (exMaximumNode->getNodeType() == AST::Int) {
-        auto value =
-            std::static_pointer_cast<ValueNode>(exMaximumNode)->getIntValue();
-        if (codeValue >= value) {
-          LangError error;
-          portValue->copyLocationTo(error);
-          error.type = LangError::ConstraintFail;
-          error.errorTokens.push_back(declaration->getEntityType());
-          error.errorTokens.push_back(portName);
-          error.errorTokens.push_back(AST::toText(constrainDecl));
-          error.errorTokens.push_back(AST::toText(portValue));
-          errors.push_back(error);
-        }
-      }
-    }
-    if (auto exMinimumNode =
-            constrainDecl->getPropertyValue("exclusiveMinimum")) {
-      if (exMinimumNode->getNodeType() == AST::Int) {
-        auto value =
-            std::static_pointer_cast<ValueNode>(exMinimumNode)->getIntValue();
-        if (codeValue <= value) {
-          LangError error;
-          portValue->copyLocationTo(error);
-          error.type = LangError::ConstraintFail;
-          error.errorTokens.push_back(declaration->getEntityType());
-          error.errorTokens.push_back(portName);
-          error.errorTokens.push_back(AST::toText(constrainDecl));
-          error.errorTokens.push_back(AST::toText(portValue));
-          errors.push_back(error);
-        }
-      }
-    }
-    if (auto multipleOfNode = constrainDecl->getPropertyValue("multipleOf")) {
-      if (multipleOfNode->getNodeType() == AST::Int) {
-        auto value =
-            std::static_pointer_cast<ValueNode>(multipleOfNode)->getIntValue();
-        if (value > 0 && codeValue % value != 0) {
-          LangError error;
-          portValue->copyLocationTo(error);
-          error.type = LangError::ConstraintFail;
-          error.errorTokens.push_back(declaration->getEntityType());
-          error.errorTokens.push_back(portName);
-          error.errorTokens.push_back(AST::toText(constrainDecl));
-          error.errorTokens.push_back(AST::toText(portValue));
-          errors.push_back(error);
-        }
-      }
-    }
-    auto allowedValuesNode = constrainDecl->getPropertyValue("allowedValues");
-    if (allowedValuesNode && allowedValuesNode->getNodeType() == AST::List) {
-      const auto &children = allowedValuesNode->getChildren();
-      if (!children.empty()) {
-        bool match = false;
-        for (const auto &item : children) {
-          if (item->getNodeType() == AST::Int) {
-            if (std::static_pointer_cast<ValueNode>(item)->getIntValue() ==
-                codeValue) {
-              match = true;
-              break;
-            }
-          }
-        }
-        if (!match) {
-          LangError error;
-          portValue->copyLocationTo(error);
-          error.type = LangError::ConstraintFail;
-          error.errorTokens.push_back(declaration->getEntityType());
-          error.errorTokens.push_back(portName);
-          error.errorTokens.push_back(AST::toText(constrainDecl));
-          error.errorTokens.push_back(AST::toText(portValue));
-          errors.push_back(error);
-        }
-      }
-    }
-  } else {
+  if (!checkNumericConstraints<IntValues>(constrainDecl, declaration, portName,
+                                          portValue, errors)) {
     LOG_ERROR() << "Failed constraint" << std::endl;
   }
 }
@@ -1738,171 +1625,259 @@ void ASTValidation::validateConstrainedReal(
     std::shared_ptr<DeclarationNode> declaration, std::string portName,
     ASTNode portValue, std::vector<LangError> &errors) {
   validateConstraintGuards(constrainDecl, errors);
-
-  if (portValue->getNodeType() == AST::Int ||
-      portValue->getNodeType() == AST::Real) {
-    auto codeValue = std::static_pointer_cast<ValueNode>(portValue)->toReal();
-    if (auto maximumNode = constrainDecl->getPropertyValue("maximum")) {
-      if (maximumNode->getNodeType() == AST::Int ||
-          maximumNode->getNodeType() == AST::Real) {
-        auto value = std::static_pointer_cast<ValueNode>(maximumNode)->toReal();
-        if (codeValue > value) {
-          LangError error;
-          portValue->copyLocationTo(error);
-          error.type = LangError::ConstraintFail;
-          error.errorTokens.push_back(declaration->getEntityType());
-          error.errorTokens.push_back(portName);
-          error.errorTokens.push_back(AST::toText(constrainDecl));
-          error.errorTokens.push_back(AST::toText(portValue));
-          errors.push_back(error);
-        }
-      }
-    }
-    if (auto minimumNode = constrainDecl->getPropertyValue("minimum")) {
-      if (minimumNode->getNodeType() == AST::Int ||
-          minimumNode->getNodeType() == AST::Real) {
-        auto value = std::static_pointer_cast<ValueNode>(minimumNode)->toReal();
-        if (codeValue < value) {
-          LangError error;
-          portValue->copyLocationTo(error);
-          error.type = LangError::ConstraintFail;
-          error.errorTokens.push_back(declaration->getEntityType());
-          error.errorTokens.push_back(portName);
-          error.errorTokens.push_back(AST::toText(constrainDecl));
-          error.errorTokens.push_back(AST::toText(portValue));
-          errors.push_back(error);
-        }
-      }
-    }
-    if (auto exMaximumNode =
-            constrainDecl->getPropertyValue("exclusiveMaximum")) {
-      if (exMaximumNode->getNodeType() == AST::Int ||
-          exMaximumNode->getNodeType() == AST::Real) {
-        auto value =
-            std::static_pointer_cast<ValueNode>(exMaximumNode)->toReal();
-        if (codeValue >= value) {
-          LangError error;
-          portValue->copyLocationTo(error);
-          error.type = LangError::ConstraintFail;
-          error.errorTokens.push_back(declaration->getEntityType());
-          error.errorTokens.push_back(portName);
-          error.errorTokens.push_back(AST::toText(constrainDecl));
-          error.errorTokens.push_back(AST::toText(portValue));
-          errors.push_back(error);
-        }
-      }
-    }
-    if (auto exMinimumNode =
-            constrainDecl->getPropertyValue("exclusiveMinimum")) {
-      if (exMinimumNode->getNodeType() == AST::Int ||
-          exMinimumNode->getNodeType() == AST::Real) {
-        auto value =
-            std::static_pointer_cast<ValueNode>(exMinimumNode)->toReal();
-        if (codeValue <= value) {
-          LangError error;
-          portValue->copyLocationTo(error);
-          error.type = LangError::ConstraintFail;
-          error.errorTokens.push_back(declaration->getEntityType());
-          error.errorTokens.push_back(portName);
-          error.errorTokens.push_back(AST::toText(constrainDecl));
-          error.errorTokens.push_back(AST::toText(portValue));
-          errors.push_back(error);
-        }
-      }
-    }
-    if (auto multipleOfNode = constrainDecl->getPropertyValue("multipleOf")) {
-      if (multipleOfNode->getNodeType() == AST::Int ||
-          multipleOfNode->getNodeType() == AST::Real) {
-        auto value =
-            std::static_pointer_cast<ValueNode>(multipleOfNode)->toReal();
-        if (value > 0.0) {
-          double quotient = codeValue / value;
-          double diff = std::abs(quotient - std::round(quotient));
-          if (diff > 1e-6) {
-            LangError error;
-            portValue->copyLocationTo(error);
-            error.type = LangError::ConstraintFail;
-            error.errorTokens.push_back(declaration->getEntityType());
-            error.errorTokens.push_back(portName);
-            error.errorTokens.push_back(AST::toText(constrainDecl));
-            error.errorTokens.push_back(AST::toText(portValue));
-            errors.push_back(error);
-          }
-        }
-      }
-    }
-    auto allowedValuesNode = constrainDecl->getPropertyValue("allowedValues");
-    if (allowedValuesNode && allowedValuesNode->getNodeType() == AST::List) {
-      const auto &children = allowedValuesNode->getChildren();
-      if (!children.empty()) {
-        bool match = false;
-        for (const auto &item : children) {
-          if (item->getNodeType() == AST::Int ||
-              item->getNodeType() == AST::Real) {
-            double val = std::static_pointer_cast<ValueNode>(item)->toReal();
-            if (std::abs(codeValue - val) < 1e-6) {
-              match = true;
-              break;
-            }
-          }
-        }
-        if (!match) {
-          LangError error;
-          portValue->copyLocationTo(error);
-          error.type = LangError::ConstraintFail;
-          error.errorTokens.push_back(declaration->getEntityType());
-          error.errorTokens.push_back(portName);
-          error.errorTokens.push_back(AST::toText(constrainDecl));
-          error.errorTokens.push_back(AST::toText(portValue));
-          errors.push_back(error);
-        }
-      }
-    }
-  }
+  checkNumericConstraints<RealValues>(constrainDecl, declaration, portName,
+                                      portValue, errors);
 }
 
 void ASTValidation::validateConstrainedString(
     std::shared_ptr<DeclarationNode> constrainDecl,
     std::shared_ptr<DeclarationNode> declaration, std::string portName,
     ASTNode portValue, std::vector<LangError> &errors) {
+  if (portValue->getNodeType() != AST::String) {
+    return;
+  }
+  const auto length = static_cast<int64_t>(
+      std::static_pointer_cast<ValueNode>(portValue)->getStringValue().size());
+  int64_t limit = 0;
+  if (readInt(constrainDecl->getPropertyValue("maxLength"), limit) &&
+      length > limit) {
+    reportConstraintFail(errors, declaration, portName, constrainDecl,
+                         portValue);
+  }
+  if (readInt(constrainDecl->getPropertyValue("minLength"), limit) &&
+      length < limit) {
+    reportConstraintFail(errors, declaration, portName, constrainDecl,
+                         portValue);
+  }
+}
 
-  if (portValue->getNodeType() == AST::String) {
-    auto codeValue =
-        std::static_pointer_cast<ValueNode>(portValue)->getStringValue();
-    if (auto maximumNode = constrainDecl->getPropertyValue("maxLength")) {
-      if (maximumNode->getNodeType() == AST::Int) {
-        auto value =
-            std::static_pointer_cast<ValueNode>(maximumNode)->getIntValue();
-        if (codeValue.size() > value) {
-          LangError error;
-          portValue->copyLocationTo(error);
-          error.type = LangError::ConstraintFail;
-          error.errorTokens.push_back(declaration->getEntityType());
-          error.errorTokens.push_back(portName);
-          error.errorTokens.push_back(AST::toText(constrainDecl));
-          error.errorTokens.push_back(AST::toText(portValue));
-          errors.push_back(error);
-        }
+// Checks one value against a constrainedList.
+struct ASTValidation::ListCheck {
+  std::shared_ptr<DeclarationNode> constrainDecl;
+  std::shared_ptr<DeclarationNode> declaration;
+  const std::string &portName;
+  ASTNode portValue;
+  const ScopeStack &scopeStack;
+  ASTNode tree;
+  const std::vector<std::string> &parentNamespace;
+  const std::string &currentFramework;
+  std::vector<LangError> &errors;
+
+  void fail() const {
+    reportConstraintFail(errors, declaration, portName, constrainDecl,
+                         portValue);
+  }
+  // [entity type, allowed list, offending element, value]
+  void failAllowed(const ASTNode &allowedNode,
+                   const std::string &element) const {
+    reportAt(errors, LangError::ConstraintFail, portValue,
+             {declaration->getEntityType(), AST::toText(allowedNode), element,
+              AST::toText(portValue)});
+  }
+  bool matches(const ASTNode &item,
+               const std::vector<std::string> &validTypes) const {
+    return matchesAllowedType(item, validTypes, scopeStack, tree,
+                              parentNamespace, currentFramework);
+  }
+  // Stands for the elements of a generator range, which are integers
+  ASTNode integerSample() const {
+    return std::make_shared<ValueNode>(
+        (int64_t)0, portValue->getFilename().c_str(), portValue->getLine());
+  }
+
+  void checkItemCount() const {
+    const int size =
+        getCollectionSize(portValue, scopeStack, tree, currentFramework);
+    auto check = [&](const char *propName, bool isMaximum) {
+      int64_t bound = 0;
+      if (!readInt(constrainDecl->getPropertyValue(propName), bound)) {
+        return;
       }
+      if (size < 0) {
+        LOG_WARNING()
+            << "Warning: Cannot evaluate array/slice size at compile time "
+               "for "
+            << propName << " constraint validation on property '" << portName
+            << "' in " << declaration->getEntityType() << std::endl;
+      } else if (isMaximum ? size > static_cast<int>(bound)
+                           : size < static_cast<int>(bound)) {
+        fail();
+      }
+    };
+    check("maxItems", true);
+    check("minItems", false);
+  }
+
+  void checkUniqueItems() const {
+    auto uniqueNode = constrainDecl->getPropertyValue("uniqueItems");
+    if (portValue->getNodeType() != AST::List || !uniqueNode ||
+        uniqueNode->getNodeType() != AST::Switch ||
+        !std::static_pointer_cast<ValueNode>(uniqueNode)->getSwitchValue()) {
+      return;
     }
-    if (auto minimumNode = constrainDecl->getPropertyValue("minLength")) {
-      if (minimumNode->getNodeType() == AST::Int) {
-        auto value =
-            std::static_pointer_cast<ValueNode>(minimumNode)->getIntValue();
-        if (codeValue.size() < value) {
-          LangError error;
-          portValue->copyLocationTo(error);
-          error.type = LangError::ConstraintFail;
-          error.errorTokens.push_back(declaration->getEntityType());
-          error.errorTokens.push_back(portName);
-          error.errorTokens.push_back(AST::toText(constrainDecl));
-          error.errorTokens.push_back(AST::toText(portValue));
-          errors.push_back(error);
-        }
+    std::unordered_set<std::string> seen;
+    for (const auto &node : portValue->getChildren()) {
+      if (!seen.insert(AST::toText(node, 0, 0, false)).second) {
+        fail();
+        return;
       }
     }
   }
-}
+
+  // The property `propName` of a list item, as text that is equal for equal
+  // values.
+  std::string itemKey(const ASTNode &itemNode,
+                      const std::string &propName) const {
+    std::shared_ptr<DeclarationNode> itemDecl;
+    if (itemNode->getNodeType() == AST::Declaration ||
+        itemNode->getNodeType() == AST::ArrayDeclaration) {
+      itemDecl = std::static_pointer_cast<DeclarationNode>(itemNode);
+    } else if (itemNode->getNodeType() == AST::Entity ||
+               itemNode->getNodeType() == AST::Array) {
+      itemDecl = findReferencedDecl(itemNode, scopeStack, tree,
+                                    parentNamespace, currentFramework);
+    }
+    ASTNode propVal;
+    if (itemDecl) {
+      propVal = itemDecl->getPropertyValue(propName);
+      if (!propVal) {
+        if (propName == "name" && !itemDecl->getName().empty()) {
+          return itemDecl->getName();
+        }
+        auto propDecl = ASTQuery::findPropertyDeclaration(itemDecl, propName,
+                                                          scopeStack, tree);
+        if (propDecl) {
+          propVal = propDecl->getPropertyValue("default");
+        }
+      }
+    }
+    if (!propVal) {
+      return "<undefined>";
+    }
+    if (propVal->getNodeType() == AST::Expression) {
+      if (auto resolved = ASTFunctions::resolveConstant(
+              propVal, scopeStack, tree, currentFramework)) {
+        propVal = resolved;
+      }
+    }
+    switch (propVal->getNodeType()) {
+    case AST::String:
+      return std::static_pointer_cast<ValueNode>(propVal)->getStringValue();
+    case AST::Int:
+    case AST::Real:
+    case AST::Switch:
+      return literalAllowedName(propVal);
+    default:
+      return AST::toText(propVal, 0, 0, false);
+    }
+  }
+
+  void checkUniqueBy() const {
+    auto uniqueByNode = constrainDecl->getPropertyValue("uniqueBy");
+    if (portValue->getNodeType() != AST::List || !uniqueByNode) {
+      return;
+    }
+    std::string propName;
+    if (uniqueByNode->getNodeType() == AST::String) {
+      propName =
+          std::static_pointer_cast<ValueNode>(uniqueByNode)->getStringValue();
+    } else if (uniqueByNode->getNodeType() == AST::Entity) {
+      propName = std::static_pointer_cast<EntityNode>(uniqueByNode)->getName();
+    }
+    if (propName.empty()) {
+      return;
+    }
+    std::unordered_set<std::string> seen;
+    for (const auto &itemNode : portValue->getChildren()) {
+      if (!seen.insert(itemKey(itemNode, propName)).second) {
+        fail();
+        return;
+      }
+    }
+  }
+
+  void checkContains() const {
+    auto containsNode = constrainDecl->getPropertyValue("contains");
+    if (!containsNode || containsNode->getNodeType() == AST::None) {
+      return;
+    }
+    std::vector<ASTNode> containsTypes =
+        containsNode->getNodeType() == AST::List
+            ? containsNode->getChildren()
+            : std::vector<ASTNode>{containsNode};
+    auto validContainsTypes = getValidTypeNames(
+        containsTypes, scopeStack, tree, parentNamespace, currentFramework);
+
+    int matchCount = 0;
+    if (portValue->getNodeType() == AST::List) {
+      for (const auto &item : portValue->getChildren()) {
+        matchCount += matches(item, validContainsTypes) ? 1 : 0;
+      }
+    } else if (portValue->getNodeType() == AST::GeneratorRange) {
+      if (matches(integerSample(), validContainsTypes)) {
+        matchCount =
+            getCollectionSize(portValue, scopeStack, tree, currentFramework);
+      }
+    }
+
+    int64_t minContains = 1;
+    readInt(constrainDecl->getPropertyValue("minContains"), minContains);
+    if (matchCount < static_cast<int>(minContains)) {
+      fail();
+    }
+    int64_t maxContains = 0;
+    if (readInt(constrainDecl->getPropertyValue("maxContains"), maxContains) &&
+        matchCount > static_cast<int>(maxContains)) {
+      fail();
+    }
+  }
+
+  void checkAllowed() const {
+    auto allowedNode = constrainDecl->getPropertyValue("allowed");
+    if (!allowedNode) {
+      return;
+    }
+    if (allowedNode->getNodeType() != AST::List) {
+      if (allowedNode->getNodeType() != AST::None) {
+        LOG_ERROR()
+            << "ERROR expecting list or none for allowed in constrainedList"
+            << std::endl;
+      }
+      return;
+    }
+    if (allowedNode->getChildren().empty()) {
+      return;
+    }
+    auto validTypes =
+        getValidTypeNames(allowedNode->getChildren(), scopeStack, tree,
+                          parentNamespace, currentFramework);
+    if (portValue->getNodeType() == AST::List) {
+      for (const auto &node : portValue->getChildren()) {
+        if (!matches(node, validTypes)) {
+          failAllowed(allowedNode, AST::toText(node));
+        }
+      }
+    } else if (portValue->getNodeType() == AST::GeneratorRange) {
+      if (!matches(integerSample(), validTypes)) {
+        failAllowed(allowedNode, "_IntLiteral");
+      }
+    } else {
+      // An array slice or bundle: its declared type must be allowed. An
+      // undeclared one is not.
+      auto foundDecl = findReferencedDecl(portValue, scopeStack, tree,
+                                          parentNamespace, currentFramework);
+      bool matched =
+          contains(validTypes, "_Any") ||
+          (foundDecl &&
+           typeOrAncestorIn(resolveTypeDecl(foundDecl, scopeStack, tree,
+                                            parentNamespace, currentFramework),
+                            validTypes, scopeStack, tree));
+      if (!matched) {
+        failAllowed(allowedNode, AST::toText(portValue));
+      }
+    }
+  }
+};
 
 void ASTValidation::validateConstrainedList(
     std::shared_ptr<DeclarationNode> constrainDecl,
@@ -1910,336 +1885,15 @@ void ASTValidation::validateConstrainedList(
     ASTNode portValue, std::vector<LangError> &errors, ScopeStack scopeStack,
     ASTNode tree, std::vector<std::string> parentNamespace,
     std::string currentFramework) {
-
   validateConstraintGuards(constrainDecl, errors);
-
-  int collSize =
-      getCollectionSize(portValue, scopeStack, tree, currentFramework);
-
-  auto maximumNode = constrainDecl->getPropertyValue("maxItems");
-  if (maximumNode && maximumNode->getNodeType() == AST::Int) {
-    int maxVal =
-        std::static_pointer_cast<ValueNode>(maximumNode)->getIntValue();
-    if (collSize < 0) {
-      LOG_WARNING()
-          << "Warning: Cannot evaluate array/slice size at compile time "
-             "for maxItems constraint validation on property '"
-          << portName << "' in " << declaration->getEntityType() << std::endl;
-    } else if (collSize > maxVal) {
-      LangError error;
-      portValue->copyLocationTo(error);
-      error.type = LangError::ConstraintFail;
-      error.errorTokens.push_back(declaration->getEntityType());
-      error.errorTokens.push_back(portName);
-      error.errorTokens.push_back(AST::toText(constrainDecl));
-      error.errorTokens.push_back(AST::toText(portValue));
-      errors.push_back(error);
-    }
-  }
-
-  auto minimumNode = constrainDecl->getPropertyValue("minItems");
-  if (minimumNode && minimumNode->getNodeType() == AST::Int) {
-    int minVal =
-        std::static_pointer_cast<ValueNode>(minimumNode)->getIntValue();
-    if (collSize < 0) {
-      LOG_WARNING()
-          << "Warning: Cannot evaluate array/slice size at compile time "
-             "for minItems constraint validation on property '"
-          << portName << "' in " << declaration->getEntityType() << std::endl;
-    } else if (collSize < minVal) {
-      LangError error;
-      portValue->copyLocationTo(error);
-      error.type = LangError::ConstraintFail;
-      error.errorTokens.push_back(declaration->getEntityType());
-      error.errorTokens.push_back(portName);
-      error.errorTokens.push_back(AST::toText(constrainDecl));
-      error.errorTokens.push_back(AST::toText(portValue));
-      errors.push_back(error);
-    }
-  }
-
-  if (portValue->getNodeType() == AST::List) {
-    if (auto uniqueNode = constrainDecl->getPropertyValue("uniqueItems")) {
-      if (uniqueNode->getNodeType() == AST::Switch &&
-          std::static_pointer_cast<ValueNode>(uniqueNode)->getSwitchValue() ==
-              true) {
-        bool repeated = false;
-        std::unordered_set<std::string> previous;
-        for (const auto &node : portValue->getChildren()) {
-          auto newString = AST::toText(node, 0, 0, false);
-          if (previous.find(newString) != previous.end()) {
-            repeated = true;
-            break;
-          }
-          previous.insert(newString);
-        }
-
-        if (repeated) {
-          LangError error;
-          portValue->copyLocationTo(error);
-          error.type = LangError::ConstraintFail;
-          error.errorTokens.push_back(declaration->getEntityType());
-          error.errorTokens.push_back(portName);
-          error.errorTokens.push_back(AST::toText(constrainDecl));
-          error.errorTokens.push_back(AST::toText(portValue));
-          errors.push_back(error);
-        }
-      }
-    }
-  }
-
-  if (portValue->getNodeType() == AST::List) {
-    if (auto uniqueByNode = constrainDecl->getPropertyValue("uniqueBy")) {
-      std::string propName;
-      if (uniqueByNode->getNodeType() == AST::String) {
-        propName =
-            std::static_pointer_cast<ValueNode>(uniqueByNode)->getStringValue();
-      } else if (uniqueByNode->getNodeType() == AST::Entity) {
-        propName =
-            std::static_pointer_cast<EntityNode>(uniqueByNode)->getName();
-      }
-      if (!propName.empty()) {
-        bool repeated = false;
-        std::unordered_set<std::string> previousValues;
-        for (const auto &itemNode : portValue->getChildren()) {
-          std::shared_ptr<DeclarationNode> itemDecl = nullptr;
-          if (itemNode->getNodeType() == AST::Declaration ||
-              itemNode->getNodeType() == AST::ArrayDeclaration) {
-            itemDecl = std::static_pointer_cast<DeclarationNode>(itemNode);
-          } else if (itemNode->getNodeType() == AST::Entity ||
-                     itemNode->getNodeType() == AST::Array) {
-            std::string name = ASTQuery::getNodeName(itemNode);
-            std::vector<std::string> namespaces = itemNode->getNamespaceList();
-            namespaces.insert(namespaces.begin(), parentNamespace.begin(),
-                              parentNamespace.end());
-            itemDecl = ASTQuery::findDeclarationByName(
-                name, scopeStack, tree, namespaces, currentFramework);
-          }
-          ASTNode propVal = nullptr;
-          if (itemDecl) {
-            propVal = itemDecl->getPropertyValue(propName);
-            if (!propVal) {
-              if (propName == "name" && !itemDecl->getName().empty()) {
-                propVal = std::make_shared<ValueNode>(
-                    itemDecl->getName(), itemDecl->getFilename().c_str(),
-                    itemDecl->getLine());
-              } else {
-                auto propDecl = ASTQuery::findPropertyDeclaration(
-                    itemDecl, propName, scopeStack, tree);
-                if (propDecl) {
-                  propVal = propDecl->getPropertyValue("default");
-                }
-              }
-            }
-          }
-          std::string valStr;
-          if (propVal) {
-            if (propVal->getNodeType() == AST::Expression) {
-              auto resolved = ASTFunctions::resolveConstant(
-                  propVal, scopeStack, tree, currentFramework);
-              if (resolved) {
-                propVal = resolved;
-              }
-            }
-            if (propVal->getNodeType() == AST::String) {
-              valStr = std::static_pointer_cast<ValueNode>(propVal)
-                           ->getStringValue();
-            } else if (propVal->getNodeType() == AST::Int) {
-              valStr = std::to_string(
-                  std::static_pointer_cast<ValueNode>(propVal)->getIntValue());
-            } else if (propVal->getNodeType() == AST::Real) {
-              std::ostringstream ss;
-              ss << std::static_pointer_cast<ValueNode>(propVal)->toReal();
-              valStr = ss.str();
-            } else if (propVal->getNodeType() == AST::Switch) {
-              valStr =
-                  std::static_pointer_cast<ValueNode>(propVal)->getSwitchValue()
-                      ? "on"
-                      : "off";
-            } else {
-              valStr = AST::toText(propVal, 0, 0, false);
-            }
-          } else {
-            valStr = "<undefined>";
-          }
-          if (previousValues.find(valStr) != previousValues.end()) {
-            repeated = true;
-            break;
-          }
-          previousValues.insert(valStr);
-        }
-
-        if (repeated) {
-          LangError error;
-          portValue->copyLocationTo(error);
-          error.type = LangError::ConstraintFail;
-          error.errorTokens.push_back(declaration->getEntityType());
-          error.errorTokens.push_back(portName);
-          error.errorTokens.push_back(AST::toText(constrainDecl));
-          error.errorTokens.push_back(AST::toText(portValue));
-          errors.push_back(error);
-        }
-      }
-    }
-  }
-
-  auto containsNode = constrainDecl->getPropertyValue("contains");
-  if (containsNode && containsNode->getNodeType() != AST::None) {
-    std::vector<ASTNode> containsTypesList;
-    if (containsNode->getNodeType() == AST::List) {
-      containsTypesList = containsNode->getChildren();
-    } else {
-      containsTypesList.push_back(containsNode);
-    }
-    auto validContainsTypes = getValidTypeNames(
-        containsTypesList, scopeStack, tree, parentNamespace, currentFramework);
-
-    int matchCount = 0;
-    if (portValue->getNodeType() == AST::List) {
-      for (const auto &item : portValue->getChildren()) {
-        if (matchesAllowedType(item, validContainsTypes, scopeStack, tree,
-                               parentNamespace, currentFramework)) {
-          matchCount++;
-        }
-      }
-    } else if (portValue->getNodeType() == AST::GeneratorRange) {
-      auto dummyInt = std::make_shared<ValueNode>(
-          (int64_t)0, portValue->getFilename().c_str(), portValue->getLine());
-      if (matchesAllowedType(dummyInt, validContainsTypes, scopeStack, tree,
-                             parentNamespace, currentFramework)) {
-        matchCount =
-            getCollectionSize(portValue, scopeStack, tree, currentFramework);
-      }
-    }
-
-    int minContainsVal = 1;
-    auto minContainsNode = constrainDecl->getPropertyValue("minContains");
-    if (minContainsNode && minContainsNode->getNodeType() == AST::Int) {
-      minContainsVal =
-          std::static_pointer_cast<ValueNode>(minContainsNode)->getIntValue();
-    }
-
-    if (matchCount < minContainsVal) {
-      LangError error;
-      portValue->copyLocationTo(error);
-      error.type = LangError::ConstraintFail;
-      error.errorTokens.push_back(declaration->getEntityType());
-      error.errorTokens.push_back(portName);
-      error.errorTokens.push_back(AST::toText(constrainDecl));
-      error.errorTokens.push_back(AST::toText(portValue));
-      errors.push_back(error);
-    }
-
-    auto maxContainsNode = constrainDecl->getPropertyValue("maxContains");
-    if (maxContainsNode && maxContainsNode->getNodeType() == AST::Int) {
-      int maxContainsVal =
-          std::static_pointer_cast<ValueNode>(maxContainsNode)->getIntValue();
-      if (matchCount > maxContainsVal) {
-        LangError error;
-        portValue->copyLocationTo(error);
-        error.type = LangError::ConstraintFail;
-        error.errorTokens.push_back(declaration->getEntityType());
-        error.errorTokens.push_back(portName);
-        error.errorTokens.push_back(AST::toText(constrainDecl));
-        error.errorTokens.push_back(AST::toText(portValue));
-        errors.push_back(error);
-      }
-    }
-  }
-
-  auto allowedNode = constrainDecl->getPropertyValue("allowed");
-
-  if (allowedNode && allowedNode->getNodeType() == AST::List) {
-    if (allowedNode->getChildren().size() > 0) {
-      auto allowedTypes = allowedNode->getChildren();
-      auto validTypes = getValidTypeNames(allowedTypes, scopeStack, tree,
-                                          parentNamespace, currentFramework);
-
-      if (portValue->getNodeType() == AST::List) {
-        for (const auto &node : portValue->getChildren()) {
-          if (!matchesAllowedType(node, validTypes, scopeStack, tree,
-                                  parentNamespace, currentFramework)) {
-            LangError error;
-            portValue->copyLocationTo(error);
-            error.type = LangError::ConstraintFail;
-            error.errorTokens.push_back(declaration->getEntityType());
-            error.errorTokens.push_back(AST::toText(allowedNode));
-            error.errorTokens.push_back(AST::toText(node));
-            error.errorTokens.push_back(AST::toText(portValue));
-            errors.push_back(error);
-          }
-        }
-      } else if (portValue->getNodeType() == AST::GeneratorRange) {
-        auto dummyInt = std::make_shared<ValueNode>(
-            (int64_t)0, portValue->getFilename().c_str(), portValue->getLine());
-        if (!matchesAllowedType(dummyInt, validTypes, scopeStack, tree,
-                                parentNamespace, currentFramework)) {
-          LangError error;
-          portValue->copyLocationTo(error);
-          error.type = LangError::ConstraintFail;
-          error.errorTokens.push_back(declaration->getEntityType());
-          error.errorTokens.push_back(AST::toText(allowedNode));
-          error.errorTokens.push_back("_IntLiteral");
-          error.errorTokens.push_back(AST::toText(portValue));
-          errors.push_back(error);
-        }
-      } else {
-        // portValue is an array slice or bundle
-        std::string name = ASTQuery::getNodeName(portValue);
-        std::vector<std::string> namespaces = portValue->getNamespaceList();
-        namespaces.insert(namespaces.begin(), parentNamespace.begin(),
-                          parentNamespace.end());
-        auto foundDecl = ASTQuery::findDeclarationByName(
-            name, scopeStack, tree, namespaces, currentFramework);
-        std::shared_ptr<DeclarationNode> typeDecl = nullptr;
-        if (foundDecl->getEntityType() == "type" ||
-            foundDecl->getEntityType() == "platformEntity") {
-          typeDecl = foundDecl;
-        } else {
-          typeDecl = ASTQuery::findTypeDeclaration(foundDecl, scopeStack, tree,
-                                                   currentFramework);
-          if (!typeDecl) {
-            typeDecl = ASTQuery::findTypeDeclarationByName(
-                foundDecl->getEntityType(), scopeStack, tree, parentNamespace,
-                currentFramework);
-          }
-        }
-        bool matched = false;
-        if (std::find(validTypes.begin(), validTypes.end(), "_Any") !=
-            validTypes.end()) {
-          matched = true;
-        } else if (typeDecl) {
-          if (std::find(validTypes.begin(), validTypes.end(),
-                        typeDecl->getName()) != validTypes.end()) {
-            matched = true;
-          } else {
-            auto inherited =
-                ASTQuery::getInheritedTypes(typeDecl, scopeStack, tree);
-            for (const auto &inh : inherited) {
-              if (std::find(validTypes.begin(), validTypes.end(),
-                            inh->getName()) != validTypes.end()) {
-                matched = true;
-                break;
-              }
-            }
-          }
-        }
-        if (!matched) {
-          LangError error;
-          portValue->copyLocationTo(error);
-          error.type = LangError::ConstraintFail;
-          error.errorTokens.push_back(declaration->getEntityType());
-          error.errorTokens.push_back(AST::toText(allowedNode));
-          error.errorTokens.push_back(AST::toText(portValue));
-          error.errorTokens.push_back(AST::toText(portValue));
-          errors.push_back(error);
-        }
-      }
-    }
-  } else if (allowedNode && allowedNode->getNodeType() != AST::None) {
-    LOG_ERROR() << "ERROR expecting list or none for allowed in constrainedList"
-                << std::endl;
-  }
+  ListCheck check{constrainDecl, declaration, portName,
+                  portValue,     scopeStack,  tree,
+                  parentNamespace, currentFramework, errors};
+  check.checkItemCount();
+  check.checkUniqueItems();
+  check.checkUniqueBy();
+  check.checkContains();
+  check.checkAllowed();
 }
 
 void ASTValidation::validateConstrainedEntity(
@@ -2289,86 +1943,51 @@ std::string ASTValidation::getTypeName(ASTNode child, ScopeStack scopeStack,
   if (!child) {
     return std::string();
   }
-  auto resolvedFrom = child->getCompilerProperty("resolvedFrom");
-  if (resolvedFrom) {
+  if (auto resolvedFrom = child->getCompilerProperty("resolvedFrom")) {
     auto resolvedTypeName = getTypeName(resolvedFrom, scopeStack, tree,
                                         parentNamespace, currentFramework);
     if (!resolvedTypeName.empty()) {
       return resolvedTypeName;
     }
   }
-  if (child->getNodeType() == AST::Declaration ||
-      child->getNodeType() == AST::ArrayDeclaration) {
-    auto decl = std::static_pointer_cast<DeclarationNode>(child);
-    if (decl->getEntityType() == "type" ||
-        decl->getEntityType() == "platformEntity") {
-      return decl->getName();
-    }
-    auto typeDeclaration =
-        ASTQuery::findTypeDeclaration(decl, scopeStack, tree, currentFramework);
-    if (!typeDeclaration) {
-      typeDeclaration = ASTQuery::findTypeDeclarationByName(
-          decl->getEntityType(), scopeStack, tree, parentNamespace,
-          currentFramework);
-    }
-    if (typeDeclaration) {
-      return typeDeclaration->getName();
-    }
-  } else if (child->getNodeType() == AST::Entity ||
-             child->getNodeType() == AST::Array) {
-    std::vector<std::string> namespaces = child->getNamespaceList();
-    namespaces.insert(namespaces.begin(), parentNamespace.begin(),
-                      parentNamespace.end());
-    auto decl = ASTQuery::findDeclarationByName(ASTQuery::getNodeName(child),
-                                                scopeStack, tree, namespaces,
-                                                currentFramework);
-    if (decl) {
-      if (decl->getEntityType() == "type" ||
-          decl->getEntityType() == "platformEntity") {
-        return decl->getName();
-      }
-      auto typeDeclaration = ASTQuery::findTypeDeclaration(
-          decl, scopeStack, tree, currentFramework);
-      if (!typeDeclaration) {
-        typeDeclaration = ASTQuery::findTypeDeclarationByName(
-            decl->getEntityType(), scopeStack, tree, parentNamespace,
-            currentFramework);
-      }
-      if (typeDeclaration) {
-        return typeDeclaration->getName();
-      }
-    }
-    return std::string();
-  } else if (child->getNodeType() == AST::String) {
-    return std::string("_StringLiteral");
-  } else if (child->getNodeType() == AST::Int) {
-    return std::string("_IntLiteral");
-  } else if (child->getNodeType() == AST::Real) {
-    return std::string("_RealLiteral");
-  } else if (child->getNodeType() == AST::Switch) {
-    return std::string("_SwitchLiteral");
-  } else if (child->getNodeType() == AST::MemberAccess) {
-    return std::string("_MemberAccess");
-  } else if (child->getNodeType() == AST::None) {
-    return std::string("_NoneLiteral");
-  } else if (child->getNodeType() == AST::List) {
-    return std::string("_List");
-  } else if (child->getNodeType() == AST::GeneratorRange) {
-    return std::string("_GeneratorRange");
-  } else if (child->getNodeType() == AST::Stream) {
-    return std::string("_StreamType");
-  } else if (child->getNodeType() == AST::Expression) {
+  std::shared_ptr<DeclarationNode> decl;
+  switch (child->getNodeType()) {
+  case AST::Declaration:
+  case AST::ArrayDeclaration:
+    decl = std::static_pointer_cast<DeclarationNode>(child);
+    break;
+  case AST::Entity:
+  case AST::Array:
+    decl = findReferencedDecl(child, scopeStack, tree, parentNamespace,
+                              currentFramework);
+    break;
+  case AST::String:
+  case AST::Int:
+  case AST::Real:
+  case AST::Switch:
+    return literalTypeName(child);
+  case AST::MemberAccess:
+    return "_MemberAccess";
+  case AST::None:
+    return "_NoneLiteral";
+  case AST::List:
+    return "_List";
+  case AST::GeneratorRange:
+    return "_GeneratorRange";
+  case AST::Stream:
+    return "_StreamType";
+  case AST::Expression: {
     auto resolved = ASTFunctions::resolveConstant(child, scopeStack, tree,
                                                   currentFramework);
-    if (resolved) {
-      if (resolved->getNodeType() == AST::Int)
-        return "_IntLiteral";
-      if (resolved->getNodeType() == AST::Real)
-        return "_RealLiteral";
-      if (resolved->getNodeType() == AST::String)
-        return "_StringLiteral";
-      if (resolved->getNodeType() == AST::Switch)
-        return "_SwitchLiteral";
+    return resolved ? literalTypeName(resolved) : std::string();
+  }
+  default:
+    return std::string();
+  }
+  if (decl) {
+    if (auto typeDecl = resolveTypeDecl(decl, scopeStack, tree, parentNamespace,
+                                        currentFramework)) {
+      return typeDecl->getName();
     }
   }
   return std::string();
@@ -2378,133 +1997,100 @@ std::vector<std::string> ASTValidation::getValidTypeNames(
     std::vector<ASTNode> portTypesList, ScopeStack scopeStack, ASTNode tree,
     std::vector<std::string> parentNamespace, std::string currentFramework) {
   std::vector<std::string> validTypeNames;
+  // A type class allows any of its members
+  auto addTypeClassMembers = [&](const std::shared_ptr<DeclarationNode> &typeClass) {
+    if (auto typesNode = typeClass->getPropertyValue("types")) {
+      for (const auto &member : typesNode->getChildren()) {
+        validTypeNames.push_back(ASTQuery::getNodeName(member));
+      }
+    }
+  };
   for (const ASTNode &validType : portTypesList) {
-    if (validType->getNodeType() == AST::String) {
+    switch (validType->getNodeType()) {
+    case AST::String: {
       std::string typeCode =
-          static_cast<ValueNode *>(validType.get())->getStringValue();
-      if (!typeCode.empty() && typeCode[0] == '_') {
-        validTypeNames.push_back(typeCode);
-      } else if (DataTypes::isDataTypeName(typeCode)) {
-        validTypeNames.push_back(typeCode);
-      } else if (typeCode == "none") {
-        validTypeNames.push_back("none");
-      } else if (ASTQuery::findTypeDeclarationByName(typeCode, scopeStack, tree,
-                                                     parentNamespace,
-                                                     currentFramework)) {
+          std::static_pointer_cast<ValueNode>(validType)->getStringValue();
+      if ((!typeCode.empty() && typeCode[0] == '_') ||
+          DataTypes::isDataTypeName(typeCode) || typeCode == "none" ||
+          ASTQuery::findTypeDeclarationByName(typeCode, scopeStack, tree,
+                                              parentNamespace,
+                                              currentFramework)) {
         validTypeNames.push_back(typeCode);
       } else if (auto typeClass = ASTQuery::findTypeClass(typeCode, tree,
                                                           currentFramework)) {
-        if (auto typesNode = typeClass->getPropertyValue("types")) {
-          for (const auto &member : typesNode->getChildren()) {
-            validTypeNames.push_back(ASTQuery::getNodeName(member));
-          }
-        }
+        addTypeClassMembers(typeClass);
       } else {
         validTypeNames.push_back("\"" + typeCode + "\"");
       }
-    } else if (validType->getNodeType() == AST::Int) {
-      auto valNode = std::static_pointer_cast<ValueNode>(validType);
-      validTypeNames.push_back(std::to_string(valNode->getIntValue()));
-    } else if (validType->getNodeType() == AST::Real) {
-      auto valNode = std::static_pointer_cast<ValueNode>(validType);
-      std::ostringstream ss;
-      ss << valNode->toReal();
-      validTypeNames.push_back(ss.str());
-    } else if (validType->getNodeType() == AST::Switch) {
-      auto valNode = std::static_pointer_cast<ValueNode>(validType);
-      validTypeNames.push_back(valNode->getSwitchValue() ? "on" : "off");
-    } else if (validType->getNodeType() == AST::None) {
+      break;
+    }
+    case AST::Int:
+    case AST::Real:
+    case AST::Switch:
+      validTypeNames.push_back(literalAllowedName(validType));
+      break;
+    case AST::None:
       validTypeNames.push_back("none");
-    } else if (validType->getNodeType() == AST::Expression) {
+      break;
+    case AST::Expression: {
       auto resolved = ASTFunctions::resolveConstant(validType, scopeStack, tree,
                                                     currentFramework);
-      if (resolved) {
-        if (resolved->getNodeType() == AST::Int) {
-          validTypeNames.push_back(std::to_string(
-              std::static_pointer_cast<ValueNode>(resolved)->getIntValue()));
-        } else if (resolved->getNodeType() == AST::Real) {
-          std::ostringstream ss;
-          ss << std::static_pointer_cast<ValueNode>(resolved)->toReal();
-          validTypeNames.push_back(ss.str());
-        } else if (resolved->getNodeType() == AST::String) {
-          validTypeNames.push_back(
-              "\"" +
-              std::static_pointer_cast<ValueNode>(resolved)->getStringValue() +
-              "\"");
-        } else if (resolved->getNodeType() == AST::Switch) {
-          validTypeNames.push_back(
-              std::static_pointer_cast<ValueNode>(resolved)->getSwitchValue()
-                  ? "on"
-                  : "off");
-        }
+      std::string name = resolved ? literalAllowedName(resolved) : "";
+      if (!name.empty()) {
+        validTypeNames.push_back(name);
       }
-    } else if (validType->getNodeType() == AST::Entity) {
+      break;
+    }
+    case AST::Entity: {
+      static const std::set<std::string> wildcards = {
+          "_Any", "_List", "_ExplicitList", "_GeneratorRange", "_Entity",
+          "none"};
       auto blockNode = std::static_pointer_cast<EntityNode>(validType);
-      if (blockNode->getName() == "_Any") {
-        validTypeNames.push_back("_Any");
-      } else if (blockNode->getName() == "_List") {
-        validTypeNames.push_back("_List");
-      } else if (blockNode->getName() == "_ExplicitList") {
-        validTypeNames.push_back("_ExplicitList");
-      } else if (blockNode->getName() == "_GeneratorRange") {
-        validTypeNames.push_back("_GeneratorRange");
-      } else if (blockNode->getName() == "_Entity") {
-        validTypeNames.push_back("_Entity");
-      } else if (blockNode->getName() == "none") {
-        validTypeNames.push_back("none");
+      if (wildcards.count(blockNode->getName())) {
+        validTypeNames.push_back(blockNode->getName());
       } else if (auto typeClass = ASTQuery::findTypeClass(
                      blockNode->getName(), tree, currentFramework)) {
-        // A type class allows any of its members
-        if (auto typesNode = typeClass->getPropertyValue("types")) {
-          for (const auto &member : typesNode->getChildren()) {
-            validTypeNames.push_back(ASTQuery::getNodeName(member));
-          }
-        }
+        addTypeClassMembers(typeClass);
       } else {
         std::vector<std::string> namespaces = blockNode->getNamespaceList();
         namespaces.insert(namespaces.begin(), parentNamespace.begin(),
                           parentNamespace.end());
-        std::shared_ptr<DeclarationNode> declaration =
-            ASTQuery::findDeclarationByName(blockNode->getName(), scopeStack,
-                                            tree, namespaces, currentFramework);
-        if (declaration) {
-          std::string validTypeName = declaration->getName();
-          validTypeNames.push_back(validTypeName);
-        } else {
-          validTypeNames.push_back(blockNode->getName());
-        }
+        auto declaration = ASTQuery::findDeclarationByName(
+            blockNode->getName(), scopeStack, tree, namespaces,
+            currentFramework);
+        validTypeNames.push_back(declaration ? declaration->getName()
+                                             : blockNode->getName());
       }
-    } else if (validType->getNodeType() == AST::Declaration) {
+      break;
+    }
+    case AST::Declaration: {
       auto constrainDecl = std::static_pointer_cast<DeclarationNode>(validType);
-
-      if (constrainDecl->getEntityType() == "constrainedInt") {
+      const std::string constraintType = constrainDecl->getEntityType();
+      if (constraintType == "constrainedInt") {
         validTypeNames.push_back("_IntLiteral");
-      }
-      if (constrainDecl->getEntityType() == "constrainedReal") {
+      } else if (constraintType == "constrainedReal") {
         validTypeNames.push_back("_IntLiteral");
         validTypeNames.push_back("_RealLiteral");
-      }
-      if (constrainDecl->getEntityType() == "constrainedString") {
+      } else if (constraintType == "constrainedString") {
         validTypeNames.push_back("_StringLiteral");
-      }
-      if (constrainDecl->getEntityType() == "constrainedList") {
+      } else if (constraintType == "constrainedList") {
         validTypeNames.push_back("_List");
-      }
-      if (constrainDecl->getEntityType() == "constrainedEntity") {
-        auto allowedNode = constrainDecl->getPropertyValue("allowed");
-        if (allowedNode) {
-          std::vector<ASTNode> allowedList;
-          if (allowedNode->getNodeType() == AST::List) {
-            allowedList = allowedNode->getChildren();
-          } else {
-            allowedList.push_back(allowedNode);
-          }
+      } else if (constraintType == "constrainedEntity") {
+        if (auto allowedNode = constrainDecl->getPropertyValue("allowed")) {
+          std::vector<ASTNode> allowedList =
+              allowedNode->getNodeType() == AST::List
+                  ? allowedNode->getChildren()
+                  : std::vector<ASTNode>{allowedNode};
           auto subTypes = getValidTypeNames(allowedList, scopeStack, tree,
                                             parentNamespace, currentFramework);
           validTypeNames.insert(validTypeNames.end(), subTypes.begin(),
                                 subTypes.end());
         }
       }
+      break;
+    }
+    default:
+      break;
     }
   }
   return validTypeNames;
@@ -2588,19 +2174,18 @@ int ASTValidation::getCollectionSize(ASTNode node, const ScopeStack &scopeStack,
     if (genRange->startIndex() && genRange->endIndex() &&
         genRange->startIndex()->getNodeType() == AST::Int &&
         genRange->endIndex()->getNodeType() == AST::Int) {
-      int start = std::static_pointer_cast<ValueNode>(genRange->startIndex())
-                      ->getIntValue();
-      int end = std::static_pointer_cast<ValueNode>(genRange->endIndex())
-                    ->getIntValue();
-      int step = 1;
+      int64_t start =
+          std::static_pointer_cast<ValueNode>(genRange->startIndex())
+              ->getIntValue();
+      int64_t end = std::static_pointer_cast<ValueNode>(genRange->endIndex())
+                        ->getIntValue();
+      int64_t step = 1;
       if (genRange->stepIndex() &&
           genRange->stepIndex()->getNodeType() == AST::Int) {
         step = std::static_pointer_cast<ValueNode>(genRange->stepIndex())
                    ->getIntValue();
       }
-      if (step != 0) {
-        return (std::abs(end - start) / std::abs(step)) + 1;
-      }
+      return static_cast<int>(ASTQuery::generatorRangeSize(start, end, step));
     }
     return -1; // dynamic or unknown
   }
@@ -2626,21 +2211,21 @@ int ASTValidation::getCollectionSize(ASTNode node, const ScopeStack &scopeStack,
               std::static_pointer_cast<GeneratorRangeNode>(indices[0]);
           if (genRange->startIndex()->getNodeType() == AST::Int &&
               genRange->endIndex()->getNodeType() == AST::Int) {
-            int start =
+            int64_t start =
                 std::static_pointer_cast<ValueNode>(genRange->startIndex())
                     ->getIntValue();
-            int end = std::static_pointer_cast<ValueNode>(genRange->endIndex())
-                          ->getIntValue();
-            int stepVal = 1;
+            int64_t end =
+                std::static_pointer_cast<ValueNode>(genRange->endIndex())
+                    ->getIntValue();
+            int64_t stepVal = 1;
             if (genRange->stepIndex() &&
                 genRange->stepIndex()->getNodeType() == AST::Int) {
               stepVal =
                   std::static_pointer_cast<ValueNode>(genRange->stepIndex())
                       ->getIntValue();
             }
-            if (stepVal > 0 && end >= start) {
-              return (end - start) / stepVal + 1;
-            }
+            return static_cast<int>(
+                ASTQuery::generatorRangeSize(start, end, stepVal));
           }
         }
       }
@@ -2669,65 +2254,43 @@ bool ASTValidation::matchesAllowedType(
   if (!element) {
     return false;
   }
+  auto matches = [&](const ASTNode &node) {
+    return matchesAllowedType(node, validTypes, scopeStack, tree,
+                              parentNamespace, currentFramework);
+  };
 
-  auto resolvedFrom = element->getCompilerProperty("resolvedFrom");
-  if (resolvedFrom) {
-    if (matchesAllowedType(resolvedFrom, validTypes, scopeStack, tree,
-                           parentNamespace, currentFramework)) {
+  // A value folded from a named constant also matches as that constant
+  if (auto resolvedFrom = element->getCompilerProperty("resolvedFrom")) {
+    if (matches(resolvedFrom)) {
       return true;
     }
   }
 
-  // 1. Check _Any wildcard
-  if (std::find(validTypes.begin(), validTypes.end(), "_Any") !=
-      validTypes.end()) {
-    // _Any matches any scalar element
-    if (!isCollectionNode(element, scopeStack, tree, parentNamespace,
-                          currentFramework)) {
-      return true;
-    }
+  // 1. Wildcards: _Any matches any single value; _Entity any declared entity
+  // that holds a value (single or bundle)
+  if (contains(validTypes, "_Any") &&
+      !isCollectionNode(element, scopeStack, tree, parentNamespace,
+                        currentFramework)) {
+    return true;
   }
-
-  // 1b. Check _Block wildcard / type: matches any block declaration entity
-  // (scalar or bundle)
-  if (std::find(validTypes.begin(), validTypes.end(), "_Entity") !=
-      validTypes.end()) {
+  if (contains(validTypes, "_Entity")) {
+    std::shared_ptr<DeclarationNode> decl;
     if (element->getNodeType() == AST::Entity) {
-      std::string name = ASTQuery::getNodeName(element);
-      std::vector<std::string> namespaces = element->getNamespaceList();
-      namespaces.insert(namespaces.begin(), parentNamespace.begin(),
-                        parentNamespace.end());
-      auto decl = ASTQuery::findDeclarationByName(name, scopeStack, tree,
-                                                  namespaces, currentFramework);
-      if (decl && (decl->getNodeType() == AST::Declaration ||
-                   decl->getNodeType() == AST::ArrayDeclaration)) {
-        std::string entityType = decl->getEntityType();
-        if (entityType != "module" && entityType != "reaction" &&
-            entityType != "loop" && entityType != "type" &&
-            entityType != "mainInputPort" && entityType != "mainOutputPort" &&
-            entityType != "propertyInputPort" &&
-            entityType != "propertyOutputPort" && entityType != "port" &&
-            entityType != "domainDefinition" &&
-            entityType != "platformModule") {
-          return true;
-        }
-      }
+      decl = findReferencedDecl(element, scopeStack, tree, parentNamespace,
+                                currentFramework);
     } else if (element->getNodeType() == AST::Declaration ||
                element->getNodeType() == AST::ArrayDeclaration) {
-      auto decl = std::static_pointer_cast<DeclarationNode>(element);
-      std::string entityType = decl->getEntityType();
-      if (entityType != "module" && entityType != "reaction" &&
-          entityType != "loop" && entityType != "type" &&
-          entityType != "mainInputPort" && entityType != "mainOutputPort" &&
-          entityType != "propertyInputPort" &&
-          entityType != "propertyOutputPort" && entityType != "port" &&
-          entityType != "domainDefinition" && entityType != "platformModule") {
-        return true;
-      }
+      decl = std::static_pointer_cast<DeclarationNode>(element);
+    }
+    if (decl &&
+        (decl->getNodeType() == AST::Declaration ||
+         decl->getNodeType() == AST::ArrayDeclaration) &&
+        holdsValue(decl->getEntityType())) {
+      return true;
     }
   }
 
-  // 2. Literals and built-in AST types
+  // 2. Literals, also as the value of a constant expression
   ASTNode evalElement = element;
   if (evalElement->getNodeType() == AST::Expression) {
     auto resolved = ASTFunctions::resolveConstant(evalElement, scopeStack, tree,
@@ -2735,129 +2298,59 @@ bool ASTValidation::matchesAllowedType(
     if (resolved) {
       evalElement = resolved;
     } else {
+      // Not constant: every operand must match
       auto expr = std::static_pointer_cast<ExpressionNode>(evalElement);
       if (expr->isUnary()) {
-        return matchesAllowedType(expr->getValue(), validTypes, scopeStack,
-                                  tree, parentNamespace, currentFramework);
-      } else {
-        return matchesAllowedType(expr->getLeft(), validTypes, scopeStack, tree,
-                                  parentNamespace, currentFramework) &&
-               matchesAllowedType(expr->getRight(), validTypes, scopeStack,
-                                  tree, parentNamespace, currentFramework);
+        return matches(expr->getValue());
       }
+      return matches(expr->getLeft()) && matches(expr->getRight());
     }
+  }
+  auto value = [&]() { return std::static_pointer_cast<ValueNode>(evalElement); };
+  switch (evalElement->getNodeType()) {
+  case AST::String:
+    return contains(validTypes, "_StringLiteral") ||
+           contains(validTypes, "\"" + value()->getStringValue() + "\"") ||
+           contains(validTypes, value()->getStringValue());
+  case AST::Int:
+    return contains(validTypes, "_IntLiteral") ||
+           contains(validTypes, std::to_string(value()->getIntValue())) ||
+           matchesNumberName(static_cast<double>(value()->getIntValue()),
+                             validTypes);
+  case AST::Real:
+    return contains(validTypes, "_RealLiteral") ||
+           matchesNumberName(value()->toReal(), validTypes);
+  case AST::Switch:
+    return contains(validTypes, "_SwitchLiteral") ||
+           contains(validTypes, value()->getSwitchValue() ? "on" : "off");
+  case AST::None:
+    return contains(validTypes, "_NoneLiteral") || contains(validTypes, "none");
+  default:
+    break;
   }
 
-  if (evalElement->getNodeType() == AST::String) {
-    if (std::find(validTypes.begin(), validTypes.end(), "_StringLiteral") !=
-        validTypes.end()) {
-      return true;
-    }
-    std::string val =
-        std::static_pointer_cast<ValueNode>(evalElement)->getStringValue();
-    std::string quoted = "\"" + val + "\"";
-    return std::find(validTypes.begin(), validTypes.end(), quoted) !=
-               validTypes.end() ||
-           std::find(validTypes.begin(), validTypes.end(), val) !=
-               validTypes.end();
-  }
-  if (evalElement->getNodeType() == AST::Int) {
-    if (std::find(validTypes.begin(), validTypes.end(), "_IntLiteral") !=
-        validTypes.end()) {
-      return true;
-    }
-    int64_t val =
-        std::static_pointer_cast<ValueNode>(evalElement)->getIntValue();
-    std::string valStr = std::to_string(val);
-    if (std::find(validTypes.begin(), validTypes.end(), valStr) !=
-        validTypes.end()) {
-      return true;
-    }
-    for (const auto &vt : validTypes) {
-      try {
-        size_t idx = 0;
-        double d = std::stod(vt, &idx);
-        if (idx == vt.size() && std::abs(d - static_cast<double>(val)) < 1e-6) {
-          return true;
-        }
-      } catch (...) {
-      }
-    }
-    return false;
-  }
-  if (evalElement->getNodeType() == AST::Real) {
-    if (std::find(validTypes.begin(), validTypes.end(), "_RealLiteral") !=
-        validTypes.end()) {
-      return true;
-    }
-    double val = std::static_pointer_cast<ValueNode>(evalElement)->toReal();
-    for (const auto &vt : validTypes) {
-      try {
-        size_t idx = 0;
-        double d = std::stod(vt, &idx);
-        if (idx == vt.size() && std::abs(d - val) < 1e-6) {
-          return true;
-        }
-      } catch (...) {
-      }
-    }
-    return false;
-  }
-  if (evalElement->getNodeType() == AST::Switch) {
-    if (std::find(validTypes.begin(), validTypes.end(), "_SwitchLiteral") !=
-        validTypes.end()) {
-      return true;
-    }
-    bool val =
-        std::static_pointer_cast<ValueNode>(evalElement)->getSwitchValue();
-    std::string str = val ? "on" : "off";
-    return std::find(validTypes.begin(), validTypes.end(), str) !=
-           validTypes.end();
-  }
-  if (evalElement->getNodeType() == AST::None) {
-    return std::find(validTypes.begin(), validTypes.end(), "_NoneLiteral") !=
-               validTypes.end() ||
-           std::find(validTypes.begin(), validTypes.end(), "none") !=
-               validTypes.end();
-  }
-  if (element->getNodeType() == AST::Stream) {
-    return std::find(validTypes.begin(), validTypes.end(), "_StreamType") !=
-           validTypes.end();
-  }
-  if (element->getNodeType() == AST::List) {
-    return std::find(validTypes.begin(), validTypes.end(), "_List") !=
-               validTypes.end() ||
-           std::find(validTypes.begin(), validTypes.end(), "_ExplicitList") !=
-               validTypes.end() ||
-           std::find(validTypes.begin(), validTypes.end(), "_ListLiteral") !=
-               validTypes.end();
-  }
-  if (element->getNodeType() == AST::GeneratorRange) {
-    return std::find(validTypes.begin(), validTypes.end(), "_List") !=
-               validTypes.end() ||
-           std::find(validTypes.begin(), validTypes.end(), "_GeneratorRange") !=
-               validTypes.end();
-  }
-  if (element->getNodeType() == AST::MemberAccess) {
+  switch (element->getNodeType()) {
+  case AST::Stream:
+    return contains(validTypes, "_StreamType");
+  case AST::List:
+    return contains(validTypes, "_List") ||
+           contains(validTypes, "_ExplicitList") ||
+           contains(validTypes, "_ListLiteral");
+  case AST::GeneratorRange:
+    return contains(validTypes, "_List") ||
+           contains(validTypes, "_GeneratorRange");
+  case AST::MemberAccess: {
     // TODO: Fully resolve the data type of member access expressions (e.g.
     // OutputPort.rate) by looking up the base object declaration and resolving
     // the accessed member property type. For now, treat member access as a
     // wildcard matching int and real literals (and port properties).
-    if (std::find(validTypes.begin(), validTypes.end(), "_IntLiteral") !=
-            validTypes.end() ||
-        std::find(validTypes.begin(), validTypes.end(), "_RealLiteral") !=
-            validTypes.end() ||
-        std::find(validTypes.begin(), validTypes.end(), "_PortProperty") !=
-            validTypes.end() ||
-        std::find(validTypes.begin(), validTypes.end(), "_DomainDefinition") !=
-            validTypes.end() ||
-        std::find(validTypes.begin(), validTypes.end(), "_StringLiteral") !=
-            validTypes.end() ||
-        std::find(validTypes.begin(), validTypes.end(), "_Any") !=
-            validTypes.end() ||
-        std::find(validTypes.begin(), validTypes.end(), "_MemberAccess") !=
-            validTypes.end()) {
-      return true;
+    static const char *memberAccessMatches[] = {
+        "_IntLiteral",   "_RealLiteral", "_PortProperty", "_DomainDefinition",
+        "_StringLiteral", "_Any",        "_MemberAccess"};
+    for (const char *name : memberAccessMatches) {
+      if (contains(validTypes, name)) {
+        return true;
+      }
     }
     // A typeClass in allowedTypes expands to its data types
     for (const auto &validType : validTypes) {
@@ -2866,101 +2359,38 @@ bool ASTValidation::matchesAllowedType(
         return true;
       }
     }
+    return false;
   }
-
-  // 3. Declarations (inline declaration or array declaration)
-  if (element->getNodeType() == AST::Declaration ||
-      element->getNodeType() == AST::ArrayDeclaration) {
+  case AST::Declaration:
+  case AST::ArrayDeclaration: {
+    // 3. An inline declaration: its type, or a type it inherits from
     auto decl = std::static_pointer_cast<DeclarationNode>(element);
     // A constant named in allowedTypes, directly or through a typeClass of
     // constants, matches itself. A value folded from it carries the
     // constant as resolvedFrom and arrives here.
     if (decl->getEntityType() == "constant" &&
-        std::find(validTypes.begin(), validTypes.end(), decl->getName()) !=
-            validTypes.end()) {
+        contains(validTypes, decl->getName())) {
       return true;
     }
-    std::shared_ptr<DeclarationNode> typeDecl = nullptr;
-    if (decl->getEntityType() == "type" ||
-        decl->getEntityType() == "platformEntity") {
-      typeDecl = decl;
-    } else {
-      typeDecl = ASTQuery::findTypeDeclaration(decl, scopeStack, tree,
-                                               currentFramework);
-      if (!typeDecl) {
-        typeDecl = ASTQuery::findTypeDeclarationByName(
-            decl->getEntityType(), scopeStack, tree, parentNamespace,
-            currentFramework);
-      }
+    return typeOrAncestorIn(resolveTypeDecl(decl, scopeStack, tree,
+                                            parentNamespace, currentFramework),
+                            validTypes, scopeStack, tree);
+  }
+  case AST::Entity:
+  case AST::Array: {
+    // 4. A name: the declaration itself, its type, or an inherited type. An
+    // undeclared name matches when it is itself an allowed type name.
+    auto decl = findReferencedDecl(element, scopeStack, tree, parentNamespace,
+                                   currentFramework);
+    if (!decl) {
+      return contains(validTypes, ASTQuery::getNodeName(element));
     }
-    if (typeDecl) {
-      if (std::find(validTypes.begin(), validTypes.end(),
-                    typeDecl->getName()) != validTypes.end()) {
-        return true;
-      }
-      auto inherited = ASTQuery::getInheritedTypes(typeDecl, scopeStack, tree);
-      for (const auto &inh : inherited) {
-        if (std::find(validTypes.begin(), validTypes.end(), inh->getName()) !=
-            validTypes.end()) {
-          return true;
-        }
-      }
-    }
+    return contains(validTypes, decl->getName()) ||
+           typeOrAncestorIn(resolveTypeDecl(decl, scopeStack, tree,
+                                            parentNamespace, currentFramework),
+                            validTypes, scopeStack, tree);
+  }
+  default:
     return false;
   }
-
-  // 4. Entities and Arrays (references to named declarations or type
-  // declarations)
-  if (element->getNodeType() == AST::Entity ||
-      element->getNodeType() == AST::Array) {
-    std::string name = ASTQuery::getNodeName(element);
-    std::vector<std::string> namespaces = element->getNamespaceList();
-    namespaces.insert(namespaces.begin(), parentNamespace.begin(),
-                      parentNamespace.end());
-    auto decl = ASTQuery::findDeclarationByName(name, scopeStack, tree,
-                                                namespaces, currentFramework);
-    if (decl) {
-      if (std::find(validTypes.begin(), validTypes.end(), decl->getName()) !=
-          validTypes.end()) {
-        return true;
-      }
-      std::shared_ptr<DeclarationNode> typeDecl = nullptr;
-      if (decl->getEntityType() == "type" ||
-          decl->getEntityType() == "platformEntity") {
-        typeDecl = decl;
-      } else {
-        typeDecl = ASTQuery::findTypeDeclaration(decl, scopeStack, tree,
-                                                 currentFramework);
-        if (!typeDecl) {
-          typeDecl = ASTQuery::findTypeDeclarationByName(
-              decl->getEntityType(), scopeStack, tree, parentNamespace,
-              currentFramework);
-        }
-      }
-      if (typeDecl) {
-        if (std::find(validTypes.begin(), validTypes.end(),
-                      typeDecl->getName()) != validTypes.end()) {
-          return true;
-        }
-        auto inherited =
-            ASTQuery::getInheritedTypes(typeDecl, scopeStack, tree);
-        for (const auto &inh : inherited) {
-          if (std::find(validTypes.begin(), validTypes.end(), inh->getName()) !=
-              validTypes.end()) {
-            return true;
-          }
-        }
-      }
-    } else {
-      // If no declaration found, check if the entity name itself matches a
-      // valid type
-      if (std::find(validTypes.begin(), validTypes.end(), name) !=
-          validTypes.end()) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  return false;
 }

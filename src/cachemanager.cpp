@@ -447,6 +447,75 @@ CacheManager::getCacheFilePath(const std::filesystem::path &sourcePath,
   return cacheDir / baseName;
 }
 
+void CacheManager::countMiss(bool invalidated) {
+  std::lock_guard<std::mutex> lock(m_mutex);
+  if (invalidated) {
+    m_stats.invalidations++;
+  }
+  m_stats.misses++;
+}
+
+void CacheManager::countHit() {
+  std::lock_guard<std::mutex> lock(m_mutex);
+  m_stats.hits++;
+}
+
+bool CacheManager::isSourceFresh(
+    const CacheEnvelopeHeader &header, const std::filesystem::path &sourceFile,
+    const std::vector<std::filesystem::path> &dependencies) {
+  const uint64_t curMtime = getFileMtime(sourceFile);
+  const uint64_t curSize = getFileSize(sourceFile);
+  // Two-tier freshness check:
+  // Fast path: if mtime & size match (and no extra dependencies), skip hashing
+  if (dependencies.empty() && header.sourceMtime == curMtime &&
+      header.sourceSize == curSize && curSize > 0) {
+    return true;
+  }
+  if (header.sourceSize != curSize) {
+    return false;
+  }
+  // Safe fallback path: check content hash + dependencies
+  uint64_t contentHash = hashFile(sourceFile);
+  for (const auto &dep : dependencies) {
+    contentHash = combineHash(contentHash, dependencyHash(dep));
+  }
+  return contentHash != 0 && contentHash == header.sourceContentHash;
+}
+
+template <typename Byte>
+bool CacheManager::readCacheEnvelope(
+    const std::filesystem::path &cacheFile, const std::string &systemTag,
+    const std::function<bool(const CacheEnvelopeHeader &)> &isFresh,
+    CacheEnvelopeHeader &header, std::vector<Byte> &payload) {
+  std::error_code ec;
+  if (!std::filesystem::exists(cacheFile, ec)) {
+    countMiss(false);
+    return false;
+  }
+  std::ifstream in(cacheFile, std::ios::binary);
+  if (!in.is_open()) {
+    countMiss(false);
+    return false;
+  }
+  in.read(reinterpret_cast<char *>(&header), sizeof(header));
+  if (!in.good() || !header.hasValidMagic() ||
+      header.compilerBuildHash != getCompilerBuildHash() ||
+      header.systemConfigHash != hashString(systemTag) || !isFresh(header)) {
+    countMiss(true);
+    return false;
+  }
+  payload.resize(static_cast<size_t>(header.payloadSize));
+  if (header.payloadSize > 0) {
+    in.read(reinterpret_cast<char *>(payload.data()),
+            static_cast<std::streamsize>(header.payloadSize));
+    if (static_cast<uint64_t>(in.gcount()) != header.payloadSize) {
+      countMiss(true);
+      return false;
+    }
+  }
+  return true;
+}
+
 bool CacheManager::loadCachedBinary(
     const std::filesystem::path &sourceFile,
     std::vector<uint8_t> &outBytes,
@@ -456,86 +525,72 @@ bool CacheManager::loadCachedBinary(
   if (!isEnabled() || isForceRecompile()) {
     return false;
   }
-
   std::error_code ec;
   if (!std::filesystem::exists(sourceFile, ec)) {
     return false;
   }
-
-  std::filesystem::path cacheFile =
-      getCacheFilePath(sourceFile, systemTag, customExt);
-  if (!std::filesystem::exists(cacheFile, ec)) {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    m_stats.misses++;
-    return false;
-  }
-
-  std::ifstream in(cacheFile, std::ios::binary);
-  if (!in.is_open()) {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    m_stats.misses++;
-    return false;
-  }
-
   CacheEnvelopeHeader header{};
-  in.read(reinterpret_cast<char *>(&header), sizeof(header));
-  if (!in.good() || !header.hasValidMagic()) {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    m_stats.invalidations++;
-    m_stats.misses++;
+  if (!readCacheEnvelope(
+          getCacheFilePath(sourceFile, systemTag, customExt), systemTag,
+          [&](const CacheEnvelopeHeader &h) {
+            return isSourceFresh(h, sourceFile, dependencies);
+          },
+          header, outBytes)) {
     return false;
   }
+  countHit();
+  return true;
+}
 
-  const uint64_t expectedCompilerHash = getCompilerBuildHash();
-  const uint64_t expectedSystemHash = hashString(systemTag);
-  if (header.compilerBuildHash != expectedCompilerHash ||
-      header.systemConfigHash != expectedSystemHash) {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    m_stats.invalidations++;
-    m_stats.misses++;
-    return false;
-  }
+bool CacheManager::writeCacheEnvelope(const std::filesystem::path &cacheFile,
+                                      const CacheEnvelopeHeader &header,
+                                      const void *payload, size_t payloadSize) {
+  // Write to a uniquely named temporary file first and move it into place,
+  // so concurrent readers never see a partially written cache file.
+  static std::atomic<uint64_t> tmpSeq{0};
+  std::filesystem::path tmpFile =
+      cacheFile.string() + ".tmp." + std::to_string(tmpSeq.fetch_add(1));
+  std::error_code ec;
 
-  const uint64_t curMtime = getFileMtime(sourceFile);
-  const uint64_t curSize = getFileSize(sourceFile);
-
-  bool fresh = false;
-  if (dependencies.empty() && header.sourceMtime == curMtime &&
-      header.sourceSize == curSize && curSize > 0) {
-    fresh = true;
-  } else if (header.sourceSize == curSize) {
-    uint64_t contentHash = hashFile(sourceFile);
-    for (const auto &dep : dependencies) {
-      contentHash = combineHash(contentHash, dependencyHash(dep));
+  {
+    std::ofstream out(tmpFile, std::ios::binary | std::ios::trunc);
+    if (!out.is_open()) {
+      return false;
     }
-    if (contentHash != 0 && contentHash == header.sourceContentHash) {
-      fresh = true;
+    out.write(reinterpret_cast<const char *>(&header), sizeof(header));
+    if (payload && payloadSize > 0) {
+      out.write(reinterpret_cast<const char *>(payload),
+                static_cast<std::streamsize>(payloadSize));
+    }
+    out.flush();
+    if (!out.good()) {
+      out.close();
+      std::filesystem::remove(tmpFile, ec);
+      return false;
     }
   }
 
-  if (!fresh) {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    m_stats.invalidations++;
-    m_stats.misses++;
-    return false;
-  }
-
-  outBytes.resize(static_cast<size_t>(header.payloadSize));
-  if (header.payloadSize > 0) {
-    in.read(reinterpret_cast<char *>(outBytes.data()),
-            static_cast<std::streamsize>(header.payloadSize));
-    if (static_cast<uint64_t>(in.gcount()) != header.payloadSize) {
-      std::lock_guard<std::mutex> lock(m_mutex);
-      m_stats.invalidations++;
-      m_stats.misses++;
+  std::filesystem::rename(tmpFile, cacheFile, ec);
+  if (ec) {
+    // rename can fail when the target is locked or on another volume; fall
+    // back to copying. Check the copy's result before removing the
+    // temporary, since remove() overwrites the error code.
+    ec.clear();
+    std::filesystem::copy_file(
+        tmpFile, cacheFile,
+        std::filesystem::copy_options::overwrite_existing, ec);
+    const bool copied = !ec;
+    std::filesystem::remove(tmpFile, ec);
+    if (!copied) {
       return false;
     }
   }
 
   {
     std::lock_guard<std::mutex> lock(m_mutex);
-    m_stats.hits++;
+    m_stats.writes++;
   }
+  maybeAutoPrune(cacheFile);
   return true;
 }
 
@@ -574,43 +629,7 @@ bool CacheManager::saveCachedBinary(
   header.serializerVersion = 0;
   header.payloadSize = size;
 
-  static std::atomic<uint64_t> tmpSeq{0};
-  std::filesystem::path tmpFile =
-      cacheFile.string() + ".tmp." + std::to_string(tmpSeq.fetch_add(1));
-
-  {
-    std::ofstream out(tmpFile, std::ios::binary | std::ios::trunc);
-    if (!out.is_open()) {
-      return false;
-    }
-    out.write(reinterpret_cast<const char *>(&header), sizeof(header));
-    out.write(reinterpret_cast<const char *>(data), static_cast<std::streamsize>(size));
-    out.flush();
-    if (!out.good()) {
-      out.close();
-      std::filesystem::remove(tmpFile, ec);
-      return false;
-    }
-  }
-
-  std::filesystem::rename(tmpFile, cacheFile, ec);
-  if (ec) {
-    ec.clear();
-    std::filesystem::copy_file(
-        tmpFile, cacheFile,
-        std::filesystem::copy_options::overwrite_existing, ec);
-    std::filesystem::remove(tmpFile, ec);
-    if (ec) {
-      return false;
-    }
-  }
-
-  {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    m_stats.writes++;
-  }
-  maybeAutoPrune(cacheFile);
-  return true;
+  return writeCacheEnvelope(cacheFile, header, data, size);
 }
 
 ASTNode CacheManager::loadCachedAST(
@@ -620,110 +639,40 @@ ASTNode CacheManager::loadCachedAST(
   if (!isEnabled() || isForceRecompile()) {
     return nullptr;
   }
-
   std::error_code ec;
   if (!std::filesystem::exists(sourceFile, ec)) {
     return nullptr;
   }
-
-  std::filesystem::path cacheFile = getCacheFilePath(sourceFile, systemTag);
-  if (!std::filesystem::exists(cacheFile, ec)) {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    m_stats.misses++;
-    return nullptr;
-  }
-
-  std::ifstream in(cacheFile, std::ios::binary);
-  if (!in.is_open()) {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    m_stats.misses++;
-    return nullptr;
-  }
-
   CacheEnvelopeHeader header{};
-  in.read(reinterpret_cast<char *>(&header), sizeof(header));
-  if (!in.good() || !header.hasValidMagic()) {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    m_stats.invalidations++;
-    m_stats.misses++;
+  std::vector<std::byte> payload;
+  if (!readCacheEnvelope(
+          getCacheFilePath(sourceFile, systemTag), systemTag,
+          [&](const CacheEnvelopeHeader &h) {
+            return isSourceFresh(h, sourceFile, dependencies);
+          },
+          header, payload)) {
     return nullptr;
   }
 
-  const uint64_t expectedCompilerHash = getCompilerBuildHash();
-  const uint64_t expectedSystemHash = hashString(systemTag);
-  if (header.compilerBuildHash != expectedCompilerHash ||
-      header.systemConfigHash != expectedSystemHash) {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    m_stats.invalidations++;
-    m_stats.misses++;
-    return nullptr;
-  }
-
-  const uint64_t curMtime = getFileMtime(sourceFile);
-  const uint64_t curSize = getFileSize(sourceFile);
-
-  // Two-tier freshness check:
-  // Fast path: if mtime & size match (and no extra dependencies), skip hashing
-  bool fresh = false;
-  if (dependencies.empty() && header.sourceMtime == curMtime &&
-      header.sourceSize == curSize && curSize > 0) {
-    fresh = true;
-  } else if (header.sourceSize == curSize) {
-    // Safe fallback path: check content hash + dependencies
-    uint64_t contentHash = hashFile(sourceFile);
-    for (const auto &dep : dependencies) {
-      contentHash = combineHash(contentHash, dependencyHash(dep));
-    }
-    if (contentHash != 0 && contentHash == header.sourceContentHash) {
-      fresh = true;
-    }
-  }
-
-  if (!fresh) {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    m_stats.invalidations++;
-    m_stats.misses++;
-    return nullptr;
-  }
-
-  std::vector<std::byte> payload(static_cast<size_t>(header.payloadSize));
-  if (header.payloadSize > 0) {
-    in.read(reinterpret_cast<char *>(payload.data()),
-            static_cast<std::streamsize>(header.payloadSize));
-    if (static_cast<uint64_t>(in.gcount()) != header.payloadSize) {
-      std::lock_guard<std::mutex> lock(m_mutex);
-      m_stats.invalidations++;
-      m_stats.misses++;
-      return nullptr;
-    }
-  }
-
-  std::unique_ptr<IASTSerializer> deserializer;
+  // Read with the current serializer, or the one that wrote the file
+  std::unique_ptr<IASTSerializer> writer;
+  IASTSerializer *deserializer = nullptr;
   if (m_serializer &&
       m_serializer->getFormatFourCC() == header.serializerFourCC &&
       m_serializer->getFormatVersion() == header.serializerVersion) {
-    ASTNode result;
-    if (m_serializer->deserializeFromBytes(payload, result) && result) {
-      std::lock_guard<std::mutex> lock(m_mutex);
-      m_stats.hits++;
-      return result;
-    }
+    deserializer = m_serializer.get();
   } else {
-    deserializer = ASTSerializerFactory::createByFourCC(header.serializerFourCC);
-    if (deserializer &&
-        deserializer->getFormatVersion() == header.serializerVersion) {
-      ASTNode result;
-      if (deserializer->deserializeFromBytes(payload, result) && result) {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        m_stats.hits++;
-        return result;
-      }
-    }
+    writer = ASTSerializerFactory::createByFourCC(header.serializerFourCC);
+    deserializer = writer.get();
   }
-
-  std::lock_guard<std::mutex> lock(m_mutex);
-  m_stats.invalidations++;
-  m_stats.misses++;
+  ASTNode result;
+  if (deserializer &&
+      deserializer->getFormatVersion() == header.serializerVersion &&
+      deserializer->deserializeFromBytes(payload, result) && result) {
+    countHit();
+    return result;
+  }
+  countMiss(true);
   return nullptr;
 }
 
@@ -763,45 +712,8 @@ bool CacheManager::saveCachedAST(
   std::filesystem::path cacheFile = getCacheFilePath(sourceFile, systemTag);
   std::filesystem::create_directories(cacheFile.parent_path(), ec);
 
-  static std::atomic<uint64_t> tmpSeq{0};
-  std::filesystem::path tmpFile =
-      cacheFile.string() + ".tmp." + std::to_string(tmpSeq.fetch_add(1));
-
-  {
-    std::ofstream out(tmpFile, std::ios::binary | std::ios::trunc);
-    if (!out.is_open()) {
-      return false;
-    }
-    out.write(reinterpret_cast<const char *>(&header), sizeof(header));
-    if (!payload.empty()) {
-      out.write(reinterpret_cast<const char *>(payload.data()),
-                static_cast<std::streamsize>(payload.size()));
-    }
-    if (!out.good()) {
-      out.close();
-      std::filesystem::remove(tmpFile, ec);
-      return false;
-    }
-  }
-
-  std::filesystem::rename(tmpFile, cacheFile, ec);
-  if (ec) {
-    ec.clear();
-    std::filesystem::copy_file(
-        tmpFile, cacheFile,
-        std::filesystem::copy_options::overwrite_existing, ec);
-    std::filesystem::remove(tmpFile, ec);
-    if (ec) {
-      return false;
-    }
-  }
-
-  {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    m_stats.writes++;
-  }
-  maybeAutoPrune(cacheFile);
-  return true;
+  return writeCacheEnvelope(cacheFile, header, payload.data(),
+                            payload.size());
 }
 
 bool CacheManager::loadCachedDirectory(const std::filesystem::path &dirPath,
@@ -810,73 +722,31 @@ bool CacheManager::loadCachedDirectory(const std::filesystem::path &dirPath,
   if (!isEnabled() || isForceRecompile()) {
     return false;
   }
-
   uint64_t curMtime = 0;
   uint64_t curSize = 0;
   uint64_t curHash = 0;
   if (!computeDirectoryFingerprint(dirPath, curMtime, curSize, curHash)) {
     return false;
   }
-
-  std::filesystem::path cacheFile = getCacheFilePath(dirPath, systemTag);
-  std::error_code ec;
-  if (!std::filesystem::exists(cacheFile, ec)) {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    m_stats.misses++;
-    return false;
-  }
-
-  std::ifstream in(cacheFile, std::ios::binary);
-  if (!in.is_open()) {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    m_stats.misses++;
-    return false;
-  }
-
   CacheEnvelopeHeader header{};
-  in.read(reinterpret_cast<char *>(&header), sizeof(header));
-  if (!in.good() || !header.hasValidMagic()) {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    m_stats.invalidations++;
-    m_stats.misses++;
+  std::vector<std::byte> payload;
+  if (!readCacheEnvelope(
+          getCacheFilePath(dirPath, systemTag), systemTag,
+          [&](const CacheEnvelopeHeader &h) {
+            return h.sourceMtime == curMtime && h.sourceSize == curSize &&
+                   h.sourceContentHash == curHash;
+          },
+          header, payload)) {
     return false;
   }
-
-  if (header.compilerBuildHash != getCompilerBuildHash() ||
-      header.systemConfigHash != hashString(systemTag) ||
-      header.sourceMtime != curMtime || header.sourceSize != curSize ||
-      header.sourceContentHash != curHash) {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    m_stats.invalidations++;
-    m_stats.misses++;
-    return false;
-  }
-
-  std::vector<std::byte> payload(static_cast<size_t>(header.payloadSize));
-  if (header.payloadSize > 0) {
-    in.read(reinterpret_cast<char *>(payload.data()),
-            static_cast<std::streamsize>(header.payloadSize));
-    if (static_cast<uint64_t>(in.gcount()) != header.payloadSize) {
-      std::lock_guard<std::mutex> lock(m_mutex);
-      m_stats.invalidations++;
-      m_stats.misses++;
-      return false;
-    }
-  }
-
   if (m_serializer &&
       m_serializer->getFormatFourCC() == header.serializerFourCC &&
-      m_serializer->getFormatVersion() == header.serializerVersion) {
-    if (m_serializer->deserializeListFromBytes(payload, outNodes)) {
-      std::lock_guard<std::mutex> lock(m_mutex);
-      m_stats.hits++;
-      return true;
-    }
+      m_serializer->getFormatVersion() == header.serializerVersion &&
+      m_serializer->deserializeListFromBytes(payload, outNodes)) {
+    countHit();
+    return true;
   }
-
-  std::lock_guard<std::mutex> lock(m_mutex);
-  m_stats.invalidations++;
-  m_stats.misses++;
+  countMiss(true);
   return false;
 }
 
@@ -913,45 +783,8 @@ bool CacheManager::saveCachedDirectory(const std::filesystem::path &dirPath,
   std::error_code ec;
   std::filesystem::create_directories(cacheFile.parent_path(), ec);
 
-  static std::atomic<uint64_t> tmpSeq{0};
-  std::filesystem::path tmpFile =
-      cacheFile.string() + ".tmp." + std::to_string(tmpSeq.fetch_add(1));
-
-  {
-    std::ofstream out(tmpFile, std::ios::binary | std::ios::trunc);
-    if (!out.is_open()) {
-      return false;
-    }
-    out.write(reinterpret_cast<const char *>(&header), sizeof(header));
-    if (!payload.empty()) {
-      out.write(reinterpret_cast<const char *>(payload.data()),
-                static_cast<std::streamsize>(payload.size()));
-    }
-    if (!out.good()) {
-      out.close();
-      std::filesystem::remove(tmpFile, ec);
-      return false;
-    }
-  }
-
-  std::filesystem::rename(tmpFile, cacheFile, ec);
-  if (ec) {
-    ec.clear();
-    std::filesystem::copy_file(
-        tmpFile, cacheFile,
-        std::filesystem::copy_options::overwrite_existing, ec);
-    std::filesystem::remove(tmpFile, ec);
-    if (ec) {
-      return false;
-    }
-  }
-
-  {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    m_stats.writes++;
-  }
-  maybeAutoPrune(cacheFile);
-  return true;
+  return writeCacheEnvelope(cacheFile, header, payload.data(),
+                            payload.size());
 }
 
 void CacheManager::clearCache(const std::filesystem::path &sourceOrCacheDir) {
@@ -1061,6 +894,186 @@ uint64_t CacheManager::getCacheDiskUsage(
   return total;
 }
 
+namespace {
+struct CacheFileInfo {
+  std::filesystem::path path;
+  uint64_t size{0};
+  std::filesystem::file_time_type mtime;
+};
+
+// 1. Removes the version partitions (v*, b_*) that are not kept.
+void pruneStaleVersions(const std::filesystem::path &cacheRoot,
+                        const CachePruneOptions &options,
+                        CachePruneStats &stats) {
+  std::vector<std::string> keepList = options.keepVersionPartitions;
+  if (keepList.empty()) {
+    keepList.push_back(CacheManager::getCompilerVersionPartition());
+  }
+  std::error_code ec;
+  std::vector<std::filesystem::path> versionDirsToRemove;
+  for (const auto &entry : std::filesystem::directory_iterator(cacheRoot, ec)) {
+    if (!entry.is_directory(ec)) {
+      continue;
+    }
+    std::string dirName = entry.path().filename().string();
+    bool isPartition = dirName.rfind("v", 0) == 0 || dirName.rfind("b_", 0) == 0;
+    if (isPartition && std::find(keepList.begin(), keepList.end(), dirName) ==
+                           keepList.end()) {
+      versionDirsToRemove.push_back(entry.path());
+    }
+  }
+  for (const auto &vDir : versionDirsToRemove) {
+    uint64_t vSize = 0;
+    size_t vFiles = 0;
+    for (const auto &f : std::filesystem::recursive_directory_iterator(vDir, ec)) {
+      if (f.is_regular_file(ec)) {
+        vSize += f.file_size(ec);
+        vFiles++;
+      }
+    }
+    if (std::filesystem::remove_all(vDir, ec) > 0) {
+      stats.directoriesRemoved++;
+      stats.filesRemoved += vFiles;
+      stats.bytesReclaimed += vSize;
+    }
+  }
+}
+
+// The source a cache file was made from, relative to its project directory:
+// `Foo.stride` for Foo.stride.<...>, `Dir` for _dir_Dir.<...>; "" otherwise.
+std::string cacheSourceItem(const std::string &fname) {
+  size_t stridePos = fname.find(".stride");
+  if (stridePos != std::string::npos) {
+    return fname.substr(0, stridePos + 7);
+  }
+  if (fname.rfind("_dir_", 0) == 0) {
+    size_t firstDot = fname.find('.');
+    if (firstDot != std::string::npos) {
+      return fname.substr(5, firstDot - 5);
+    }
+  }
+  return std::string();
+}
+
+// Whether a cache file in a sibling .strdcache (or the cache root) was made
+// from a source that no longer exists.
+bool isOrphan(const std::filesystem::path &fPath,
+              const std::filesystem::path &cacheRoot) {
+  std::filesystem::path current = fPath.parent_path();
+  std::filesystem::path projectDir;
+  while (!current.empty() && current != current.root_path()) {
+    if (current.filename() == CacheManager::kDefaultCacheFolderName ||
+        current == cacheRoot) {
+      projectDir = current.parent_path();
+      break;
+    }
+    current = current.parent_path();
+  }
+  if (projectDir.empty()) {
+    return false;
+  }
+  std::string sourceItem = cacheSourceItem(fPath.filename().string());
+  std::error_code chkEc;
+  return !sourceItem.empty() &&
+         !std::filesystem::exists(projectDir / sourceItem, chkEc);
+}
+
+// 2. Removes cache files that are too old or whose source is gone, and
+// returns the others.
+std::vector<CacheFileInfo>
+pruneOldAndOrphanFiles(const std::filesystem::path &cacheRoot,
+                       const CachePruneOptions &options,
+                       CachePruneStats &stats) {
+  const auto now = std::filesystem::file_time_type::clock::now();
+  std::error_code ec;
+  std::vector<CacheFileInfo> kept;
+  std::vector<CacheFileInfo> filesToDelete;
+  for (const auto &entry :
+       std::filesystem::recursive_directory_iterator(cacheRoot, ec)) {
+    if (!entry.is_regular_file(ec)) {
+      continue;
+    }
+    const auto fPath = entry.path();
+    const std::string ext = fPath.extension().string();
+    if (ext != CacheManager::kCacheExtension && ext != ".obj" && ext != ".bc") {
+      continue;
+    }
+    CacheFileInfo info{fPath, entry.file_size(ec), entry.last_write_time(ec)};
+    bool tooOld =
+        options.maxAge.count() > 0 &&
+        std::chrono::duration_cast<std::chrono::hours>(now - info.mtime) >
+            options.maxAge;
+    if (tooOld || (options.pruneOrphans && isOrphan(fPath, cacheRoot))) {
+      filesToDelete.push_back(info);
+    } else {
+      kept.push_back(info);
+    }
+  }
+  for (const auto &f : filesToDelete) {
+    if (std::filesystem::remove(f.path, ec)) {
+      stats.filesRemoved++;
+      stats.bytesReclaimed += f.size;
+    }
+  }
+  return kept;
+}
+
+// 3. Removes the least recently written files until the cache is down to
+// pruneToFraction of maxSizeBytes.
+void evictLeastRecentlyUsed(std::vector<CacheFileInfo> fileInfos,
+                            const CachePruneOptions &options,
+                            CachePruneStats &stats) {
+  uint64_t totalSize = 0;
+  for (const auto &info : fileInfos) {
+    totalSize += info.size;
+  }
+  if (options.maxSizeBytes == 0 || totalSize <= options.maxSizeBytes) {
+    return;
+  }
+  std::sort(fileInfos.begin(), fileInfos.end(),
+            [](const CacheFileInfo &a, const CacheFileInfo &b) {
+              return a.mtime < b.mtime;
+            });
+  const uint64_t targetSize = static_cast<uint64_t>(
+      static_cast<double>(options.maxSizeBytes) * options.pruneToFraction);
+  std::error_code ec;
+  for (const auto &info : fileInfos) {
+    if (totalSize <= targetSize) {
+      break;
+    }
+    if (std::filesystem::remove(info.path, ec)) {
+      stats.filesRemoved++;
+      stats.bytesReclaimed += info.size;
+      totalSize = (totalSize > info.size) ? (totalSize - info.size) : 0;
+    }
+  }
+}
+
+// 4. Removes the directories left empty, deepest first.
+void removeEmptyDirectories(const std::filesystem::path &cacheRoot,
+                            CachePruneStats &stats) {
+  std::error_code ec;
+  std::vector<std::filesystem::path> dirs;
+  for (const auto &entry :
+       std::filesystem::recursive_directory_iterator(cacheRoot, ec)) {
+    if (entry.is_directory(ec)) {
+      dirs.push_back(entry.path());
+    }
+  }
+  std::sort(dirs.begin(), dirs.end(),
+            [](const std::filesystem::path &a, const std::filesystem::path &b) {
+              return a.string().size() > b.string().size();
+            });
+  for (const auto &dir : dirs) {
+    std::error_code emptyEc;
+    if (std::filesystem::is_empty(dir, emptyEc) &&
+        std::filesystem::remove(dir, emptyEc)) {
+      stats.directoriesRemoved++;
+    }
+  }
+}
+} // namespace
+
 CachePruneStats CacheManager::pruneCache(
     const CachePruneOptions &options,
     const std::filesystem::path &targetCacheDir) {
@@ -1074,182 +1087,17 @@ CachePruneStats CacheManager::pruneCache(
   } else if (std::filesystem::exists(cacheRoot / kDefaultCacheFolderName, ec)) {
     cacheRoot = cacheRoot / kDefaultCacheFolderName;
   }
-
   if (!std::filesystem::exists(cacheRoot, ec) ||
       !std::filesystem::is_directory(cacheRoot, ec)) {
     return stats;
   }
 
-  auto now = std::filesystem::file_time_type::clock::now();
-
-  // 1. Stale version partitions pruning
   if (options.pruneStaleVersions) {
-    std::string activePartition = getCompilerVersionPartition();
-    std::vector<std::string> keepList = options.keepVersionPartitions;
-    if (keepList.empty()) {
-      keepList.push_back(activePartition);
-    }
-
-    std::vector<std::filesystem::path> versionDirsToRemove;
-    for (const auto &entry : std::filesystem::directory_iterator(cacheRoot, ec)) {
-      if (entry.is_directory(ec)) {
-        std::string dirName = entry.path().filename().string();
-        if (dirName.rfind("v", 0) == 0 || dirName.rfind("b_", 0) == 0) {
-          bool keep = false;
-          for (const auto &k : keepList) {
-            if (dirName == k) {
-              keep = true;
-              break;
-            }
-          }
-          if (!keep) {
-            versionDirsToRemove.push_back(entry.path());
-          }
-        }
-      }
-    }
-
-    for (const auto &vDir : versionDirsToRemove) {
-      uint64_t vSize = 0;
-      size_t vFiles = 0;
-      for (const auto &f : std::filesystem::recursive_directory_iterator(vDir, ec)) {
-        if (f.is_regular_file(ec)) {
-          vSize += f.file_size(ec);
-          vFiles++;
-        }
-      }
-      if (std::filesystem::remove_all(vDir, ec) > 0) {
-        stats.directoriesRemoved++;
-        stats.filesRemoved += vFiles;
-        stats.bytesReclaimed += vSize;
-      }
-    }
+    pruneStaleVersions(cacheRoot, options, stats);
   }
-
-  struct CacheFileInfo {
-    std::filesystem::path path;
-    uint64_t size{0};
-    std::filesystem::file_time_type mtime;
-  };
-
-  std::vector<CacheFileInfo> fileInfos;
-  std::vector<std::filesystem::path> filesToDelete;
-
-  for (const auto &entry : std::filesystem::recursive_directory_iterator(cacheRoot, ec)) {
-    if (entry.is_regular_file(ec)) {
-      auto fPath = entry.path();
-      std::string ext = fPath.extension().string();
-      if (ext == kCacheExtension || ext == ".obj" || ext == ".bc") {
-        uint64_t fSize = entry.file_size(ec);
-        auto fMtime = entry.last_write_time(ec);
-
-        // Check age
-        if (options.maxAge.count() > 0) {
-          auto age = std::chrono::duration_cast<std::chrono::hours>(now - fMtime);
-          if (age > options.maxAge) {
-            filesToDelete.push_back(fPath);
-            stats.filesRemoved++;
-            stats.bytesReclaimed += fSize;
-            continue;
-          }
-        }
-
-        // Check orphan if in sibling .strdcache or cacheRoot
-        if (options.pruneOrphans) {
-          std::filesystem::path current = fPath.parent_path();
-          std::filesystem::path projectDir;
-          while (!current.empty() && current != current.root_path()) {
-            if (current.filename() == kDefaultCacheFolderName || current == cacheRoot) {
-              projectDir = current.parent_path();
-              break;
-            }
-            current = current.parent_path();
-          }
-
-          if (!projectDir.empty()) {
-            std::string fname = fPath.filename().string();
-            std::string sourceItem;
-            size_t stridePos = fname.find(".stride");
-            if (stridePos != std::string::npos) {
-              sourceItem = fname.substr(0, stridePos + 7);
-            } else if (fname.rfind("_dir_", 0) == 0) {
-              size_t firstDot = fname.find('.');
-              if (firstDot != std::string::npos) {
-                sourceItem = fname.substr(5, firstDot - 5);
-              }
-            }
-
-            if (!sourceItem.empty()) {
-              std::error_code chkEc;
-              if (!std::filesystem::exists(projectDir / sourceItem, chkEc)) {
-                filesToDelete.push_back(fPath);
-                stats.filesRemoved++;
-                stats.bytesReclaimed += fSize;
-                continue;
-              }
-            }
-          }
-        }
-
-        fileInfos.push_back(CacheFileInfo{fPath, fSize, fMtime});
-      }
-    }
-  }
-
-  for (const auto &f : filesToDelete) {
-    std::filesystem::remove(f, ec);
-  }
-
-  // 3. LRU Quota eviction
-  if (options.maxSizeBytes > 0) {
-    uint64_t totalSize = 0;
-    for (const auto &info : fileInfos) {
-      totalSize += info.size;
-    }
-
-    if (totalSize > options.maxSizeBytes) {
-      std::sort(fileInfos.begin(), fileInfos.end(),
-                [](const CacheFileInfo &a, const CacheFileInfo &b) {
-                  return a.mtime < b.mtime;
-                });
-
-      uint64_t targetSize = static_cast<uint64_t>(
-          static_cast<double>(options.maxSizeBytes) * options.pruneToFraction);
-
-      for (const auto &info : fileInfos) {
-        if (totalSize <= targetSize) {
-          break;
-        }
-        if (std::filesystem::remove(info.path, ec)) {
-          stats.filesRemoved++;
-          stats.bytesReclaimed += info.size;
-          totalSize = (totalSize > info.size) ? (totalSize - info.size) : 0;
-        }
-      }
-    }
-  }
-
-  // 4. Clean up any empty directories
-  std::vector<std::filesystem::path> emptyDirs;
-  for (const auto &entry :
-       std::filesystem::recursive_directory_iterator(cacheRoot, ec)) {
-    if (entry.is_directory(ec)) {
-      emptyDirs.push_back(entry.path());
-    }
-  }
-  std::sort(emptyDirs.begin(), emptyDirs.end(),
-            [](const std::filesystem::path &a, const std::filesystem::path &b) {
-              return a.string().size() > b.string().size();
-            });
-  for (const auto &dir : emptyDirs) {
-    std::error_code emptyEc;
-    if (std::filesystem::is_empty(dir, emptyEc)) {
-      if (std::filesystem::remove(dir, emptyEc)) {
-        stats.directoriesRemoved++;
-      }
-    }
-  }
-
+  auto remaining = pruneOldAndOrphanFiles(cacheRoot, options, stats);
+  evictLeastRecentlyUsed(std::move(remaining), options, stats);
+  removeEmptyDirectories(cacheRoot, stats);
   return stats;
 }
 

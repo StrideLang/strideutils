@@ -53,6 +53,31 @@ bool declMatchesNameAndAt(const std::string &objectName,
   }
   return false;
 }
+
+// Splits `A::B::Name`: appends A and B to `scopes` and returns Name.
+std::string splitQualifiedName(const std::string &name,
+                               std::vector<std::string> &scopes) {
+  std::string baseName = name;
+  size_t pos = 0;
+  while ((pos = baseName.find("::")) != std::string::npos) {
+    scopes.push_back(baseName.substr(0, pos));
+    baseName = baseName.substr(pos + 2);
+  }
+  return baseName;
+}
+
+bool isDeclaration(const ASTNode &node) {
+  return node->getNodeType() == AST::Declaration ||
+         node->getNodeType() == AST::ArrayDeclaration;
+}
+
+std::string frameworkOf(const ASTNode &node) {
+  ASTNode frameworkNode = node->getCompilerProperty("framework");
+  if (frameworkNode && frameworkNode->getNodeType() == AST::String) {
+    return std::static_pointer_cast<ValueNode>(frameworkNode)->getStringValue();
+  }
+  return std::string();
+}
 } // namespace
 
 std::vector<StreamEntityDescriptor>
@@ -360,58 +385,45 @@ std::vector<std::shared_ptr<DeclarationNode>> ASTQuery::findAllDeclarations(
     std::vector<std::string> namespaces, std::string currentFramework) {
   std::vector<std::shared_ptr<DeclarationNode>> decls;
   std::vector<std::string> scopesList = namespaces;
-  std::string baseName = objectName;
-  size_t pos = 0;
-  while ((pos = baseName.find("::")) != std::string::npos) {
-    scopesList.push_back(baseName.substr(0, pos));
-    baseName = baseName.substr(pos + 2);
-  }
-  objectName = baseName;
+  objectName = splitQualifiedName(objectName, scopesList);
 
+  auto add = [&](const std::shared_ptr<DeclarationNode> &decl) {
+    if (std::find(decls.begin(), decls.end(), decl) == decls.end()) {
+      decls.push_back(decl);
+    }
+  };
+  // Scopes, innermost first. A declaration from a framework also matches
+  // when qualified as seen from inside its own framework.
   for (auto subScopeIt = scopeStack.rbegin(); subScopeIt != scopeStack.rend();
        subScopeIt++) {
-    auto subScope = *subScopeIt;
-    for (const ASTNode &scopeNode : subScope.second) {
-      if (scopeNode->getNodeType() == AST::ArrayDeclaration ||
-          scopeNode->getNodeType() == AST::Declaration) {
-        std::shared_ptr<DeclarationNode> decl =
-            std::static_pointer_cast<DeclarationNode>(scopeNode);
-        if (declMatchesNameAndAt(objectName, decl, true)) {
-          if (ASTQuery::namespaceMatch(scopesList, decl, currentFramework)) {
-            if (std::find(decls.begin(), decls.end(), decl) == decls.end()) {
-              decls.push_back(decl);
-            }
-          } else {
-            auto frameworkNode = decl->getCompilerProperty("framework");
-            if (frameworkNode && frameworkNode->getNodeType() == AST::String) {
-              std::string frameworkName =
-                  std::static_pointer_cast<ValueNode>(frameworkNode)
-                      ->getStringValue();
-              if (ASTQuery::namespaceMatch(scopesList, decl, frameworkName)) {
-                if (std::find(decls.begin(), decls.end(), decl) ==
-                    decls.end()) {
-                  decls.push_back(decl);
-                }
-              }
-            }
-          }
+    for (const ASTNode &scopeNode : subScopeIt->second) {
+      if (!isDeclaration(scopeNode)) {
+        continue;
+      }
+      auto decl = std::static_pointer_cast<DeclarationNode>(scopeNode);
+      if (!declMatchesNameAndAt(objectName, decl, true)) {
+        continue;
+      }
+      if (ASTQuery::namespaceMatch(scopesList, decl, currentFramework)) {
+        add(decl);
+      } else {
+        ASTNode frameworkNode = decl->getCompilerProperty("framework");
+        if (frameworkNode && frameworkNode->getNodeType() == AST::String &&
+            ASTQuery::namespaceMatch(scopesList, decl, frameworkOf(decl))) {
+          add(decl);
         }
       }
     }
   }
   if (tree) {
     for (const ASTNode &node : tree->getChildren()) {
-      if (node->getNodeType() == AST::ArrayDeclaration ||
-          node->getNodeType() == AST::Declaration) {
-        std::shared_ptr<DeclarationNode> decl =
-            std::static_pointer_cast<DeclarationNode>(node);
-        if (declMatchesNameAndAt(objectName, decl, true)) {
-          if (ASTQuery::namespaceMatch(scopesList, decl, currentFramework)) {
-            if (std::find(decls.begin(), decls.end(), decl) == decls.end()) {
-              decls.push_back(decl);
-            }
-          }
-        }
+      if (!isDeclaration(node)) {
+        continue;
+      }
+      auto decl = std::static_pointer_cast<DeclarationNode>(node);
+      if (declMatchesNameAndAt(objectName, decl, true) &&
+          ASTQuery::namespaceMatch(scopesList, decl, currentFramework)) {
+        add(decl);
       }
     }
   }
@@ -434,13 +446,7 @@ std::shared_ptr<DeclarationNode> ASTQuery::findTypeDeclarationByName(
     std::string typeName, ScopeStack scope, ASTNode tree,
     std::vector<std::string> namespaces, std::string currentFramework) {
   std::vector<std::string> scopesList = namespaces;
-  std::string baseTypeName = typeName;
-  size_t pos = 0;
-  while ((pos = baseTypeName.find("::")) != std::string::npos) {
-    scopesList.push_back(baseTypeName.substr(0, pos));
-    baseTypeName = baseTypeName.substr(pos + 2);
-  }
-  typeName = baseTypeName;
+  typeName = splitQualifiedName(typeName, scopesList);
 
   auto getDecl = [&](ASTNode scopeMember, std::string typeName,
                      std::vector<std::string> namespaces)
@@ -469,12 +475,11 @@ std::shared_ptr<DeclarationNode> ASTQuery::findTypeDeclarationByName(
     }
     return nullptr;
   };
+  // The tree first, then the scopes from the outermost
   if (tree) {
     for (const ASTNode &node : tree->getChildren()) {
-      if (node->getNodeType() == AST::Declaration ||
-          node->getNodeType() == AST::ArrayDeclaration) {
-        auto decl = getDecl(node, typeName, namespaces);
-        if (decl) {
+      if (isDeclaration(node)) {
+        if (auto decl = getDecl(node, typeName, namespaces)) {
           return decl;
         }
       }
@@ -482,10 +487,8 @@ std::shared_ptr<DeclarationNode> ASTQuery::findTypeDeclarationByName(
   }
   for (const auto &subScope : scope) {
     for (const auto &scopeMember : subScope.second) {
-      if (scopeMember->getNodeType() == AST::Declaration ||
-          scopeMember->getNodeType() == AST::ArrayDeclaration) {
-        auto decl = getDecl(scopeMember, typeName, namespaces);
-        if (decl) {
+      if (isDeclaration(scopeMember)) {
+        if (auto decl = getDecl(scopeMember, typeName, namespaces)) {
           return decl;
         }
       }
@@ -511,17 +514,8 @@ std::string ASTQuery::getNodeName(ASTNode node) {
     }
     return n;
   } else if (node->getNodeType() == AST::Array) {
-    ArrayNode *arrayNode = static_cast<ArrayNode *>(node.get());
-    std::string n = arrayNode->getName();
-    auto atProp = node->getCompilerProperty("_at");
-    if (atProp) {
-      if (atProp->getNodeType() == AST::String) {
-        n += "@" + std::static_pointer_cast<ValueNode>(atProp)->getStringValue();
-      } else if (atProp->getNodeType() == AST::Int) {
-        n += "@" + std::to_string(std::static_pointer_cast<ValueNode>(atProp)->getIntValue());
-      }
-    }
-    return n;
+    // Arrays have no `_at`: the parser rejects Arr[i]@Domain
+    return static_cast<ArrayNode *>(node.get())->getName();
   } else if (node->getNodeType() == AST::Function) {
     FunctionNode *func = static_cast<FunctionNode *>(node.get());
     std::string n = func->getName();
@@ -691,6 +685,17 @@ bool ASTQuery::isGenerator(std::shared_ptr<DeclarationNode> decl) {
          std::static_pointer_cast<ValueNode>(isGenProp)->getSwitchValue();
 }
 
+int64_t ASTQuery::generatorRangeSize(int64_t start, int64_t end,
+                                     int64_t step) {
+  if (step > 0 && end >= start) {
+    return (end - start) / step + 1;
+  }
+  if (step < 0 && end <= start) {
+    return (start - end) / (-step) + 1;
+  }
+  return 0;
+}
+
 int ASTQuery::getEntityDeclaredSize(std::shared_ptr<DeclarationNode> entityDecl,
                                     ScopeStack scope, ASTNode tree,
                                     std::vector<LangError> *errors) {
@@ -713,10 +718,8 @@ int ASTQuery::getEntityDeclaredSize(std::shared_ptr<DeclarationNode> entityDecl,
             stepVal =
                 ASTFunctions::evaluateConstInteger(step, scope, tree, errors);
           }
-          if (stepVal > 0 && endIndex >= startIndex) {
-            return (endIndex - startIndex) / stepVal + 1;
-          }
-          return 0;
+          return static_cast<int>(
+              generatorRangeSize(startIndex, endIndex, stepVal));
         } else if (rangeProp->getNodeType() == AST::Range) {
           auto rNode = std::static_pointer_cast<RangeNode>(rangeProp);
           ASTNode start = rNode->startIndex();
@@ -1280,6 +1283,20 @@ ASTQuery::getModuleEntities(std::shared_ptr<DeclarationNode> moduleDecl) {
   }
 
   return blocks;
+}
+
+std::vector<ASTNode>
+ASTQuery::getCallableMembers(std::shared_ptr<DeclarationNode> callableDecl) {
+  std::vector<ASTNode> members = getModuleEntities(callableDecl);
+  if (!callableDecl) {
+    return members;
+  }
+  if (ASTNode ports = callableDecl->getPropertyValue("ports")) {
+    for (const ASTNode &port : ports->getChildren()) {
+      members.push_back(port);
+    }
+  }
+  return members;
 }
 
 std::vector<ASTNode>
@@ -2019,7 +2036,6 @@ ASTQuery::findDeclarationForNode(ASTNode node, const ScopeStack &scopeStack,
   return findDeclarationByName(
       getNodeName(node), node->isRootQualified() ? ScopeStack{} : scopeStack,
       tree, node->getNamespaceList(), framework);
-
 }
 
 std::vector<std::shared_ptr<DeclarationNode>>
@@ -2032,7 +2048,6 @@ ASTQuery::findAllDeclarationsForNode(ASTNode node, const ScopeStack &scopeStack,
   return findAllDeclarations(
       getNodeName(node), node->isRootQualified() ? ScopeStack{} : scopeStack,
       tree, node->getNamespaceList(), currentFramework);
-
 }
 
 bool ASTQuery::namespaceMatch(std::vector<std::string> scopeList,
@@ -2043,12 +2058,7 @@ bool ASTQuery::namespaceMatch(std::vector<std::string> scopeList,
   }
   auto declScopesNode = decl->getCompilerProperty("namespaceTree");
 
-  auto frameworkNode = decl->getCompilerProperty("framework");
-  std::string framework;
-  if (frameworkNode && frameworkNode->getNodeType() == AST::String) {
-    framework =
-        std::static_pointer_cast<ValueNode>(frameworkNode)->getStringValue();
-  }
+  std::string framework = frameworkOf(decl);
   std::vector<std::string> namespaceTree;
   // Add import namespaces
   if (declScopesNode) {
@@ -2062,18 +2072,13 @@ bool ASTQuery::namespaceMatch(std::vector<std::string> scopeList,
   // Remove namespace if calling from within the same framework
   if (framework == currentFramework && namespaceTree.size() > 0 &&
       namespaceTree.at(0) == currentFramework) {
-    //    if (scopeList.size() > 0 && scopeList.at(0) != currentFramework) {
     namespaceTree.erase(namespaceTree.begin());
-    //    }
   }
+  // From outside its framework, a declaration is qualified by it
   if (framework.size() > 0 && framework != currentFramework) {
     if (namespaceTree.size() == 0 || framework != namespaceTree.at(0)) {
       namespaceTree.insert(namespaceTree.begin(), framework);
     }
-  } else {
-    //      if (scopeList.size() > 0 && scopeList[0] == framework) {
-    //        scopeList.erase(scopeList.begin());
-    //      }
   }
   if (namespaceTree.size() != scopeList.size()) {
     return false;
@@ -2092,55 +2097,34 @@ std::shared_ptr<DeclarationNode> ASTQuery::findDeclarationByName(
     std::string objectName, const ScopeStack &scopeStack, ASTNode tree,
     std::vector<std::string> namespaces, std::string framework) {
   std::vector<std::string> scopesList = namespaces;
-  std::string baseName = objectName;
-  size_t pos = 0;
-  while ((pos = baseName.find("::")) != std::string::npos) {
-    scopesList.push_back(baseName.substr(0, pos));
-    baseName = baseName.substr(pos + 2);
-  }
-  objectName = baseName;
+  objectName = splitQualifiedName(objectName, scopesList);
 
+  // Scopes innermost first, then the tree. In the tree, a lookup inside a
+  // framework only finds that framework's declarations.
   auto searchScopesAndTree = [&](bool matchAnyAtIfUnspecified)
       -> std::shared_ptr<DeclarationNode> {
+    auto matches = [&](const ASTNode &node) {
+      return isDeclaration(node) &&
+             declMatchesNameAndAt(
+                 objectName, std::static_pointer_cast<DeclarationNode>(node),
+                 matchAnyAtIfUnspecified) &&
+             ASTQuery::namespaceMatch(
+                 scopesList, std::static_pointer_cast<DeclarationNode>(node),
+                 framework);
+    };
     for (auto subScopeIt = scopeStack.rbegin(); subScopeIt != scopeStack.rend();
          subScopeIt++) {
-      auto subScope = *subScopeIt;
-      for (const ASTNode &scopeNode : subScope.second) {
-        if (scopeNode->getNodeType() == AST::ArrayDeclaration ||
-            scopeNode->getNodeType() == AST::Declaration) {
-          std::shared_ptr<DeclarationNode> decl =
-              std::static_pointer_cast<DeclarationNode>(scopeNode);
-          if (declMatchesNameAndAt(objectName, decl, matchAnyAtIfUnspecified)) {
-            if (ASTQuery::namespaceMatch(scopesList, decl, framework)) {
-              return decl;
-            }
-          }
+      for (const ASTNode &scopeNode : subScopeIt->second) {
+        if (matches(scopeNode)) {
+          return std::static_pointer_cast<DeclarationNode>(scopeNode);
         }
       }
     }
     if (tree) {
       for (const ASTNode &node : tree->getChildren()) {
-        if (node->getNodeType() == AST::ArrayDeclaration ||
-            node->getNodeType() == AST::Declaration) {
-          std::shared_ptr<DeclarationNode> decl =
-              std::static_pointer_cast<DeclarationNode>(node);
-          if (declMatchesNameAndAt(objectName, decl, matchAnyAtIfUnspecified)) {
-            if (ASTQuery::namespaceMatch(scopesList, decl, framework)) {
-              if (framework.size() > 0) {
-                auto platformNode = decl->getCompilerProperty("framework");
-                if (platformNode && platformNode->getNodeType() == AST::String) {
-                  auto platformString =
-                      std::static_pointer_cast<ValueNode>(platformNode)
-                          ->getStringValue();
-                  if (platformString == framework) {
-                    return decl;
-                  }
-                }
-              } else {
-                return decl;
-              }
-            }
-          }
+        if (matches(node) &&
+            (framework.empty() || frameworkOf(node) == framework)) {
+          return std::static_pointer_cast<DeclarationNode>(node);
         }
       }
     }
@@ -2152,8 +2136,9 @@ std::shared_ptr<DeclarationNode> ASTQuery::findDeclarationByName(
     decl = searchScopesAndTree(true);
   }
   if (!decl && framework.size() > 0) {
-    // If not found try to find in root namespace
-    return findDeclarationByName(objectName, scopeStack, tree, namespaces);
+    // If not found try to find in root namespace, keeping the qualifier
+    // (objectName has had it split off into scopesList)
+    return findDeclarationByName(objectName, scopeStack, tree, scopesList);
   }
   return decl;
 }

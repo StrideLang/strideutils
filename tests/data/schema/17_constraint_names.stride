@@ -1,0 +1,24 @@
+constant Limit { value: 3 }
+signal Threshold {}
+
+module Check {
+    ports: []
+}
+
+module Checked {
+    ports: [
+        mainOutputPort OutputPort {
+            entity: Output
+        }
+    ]
+    entities: [
+        constant Local { value: 2 }
+        signal Output {}
+    ]
+    constraints: [
+        [OutputPort.rate, Local] >> Check();
+        [Limit, 0] >> Check();
+        [Threshold, 0] >> Check();
+        [Missing, 0] >> Check();
+    ]
+}

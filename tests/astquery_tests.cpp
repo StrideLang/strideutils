@@ -297,3 +297,27 @@ TEST_F(ASTQueryTest, PropertyDeclarationQueries) {
       inBlockDecl, "nonExistentField", scope, tree);
   EXPECT_EQ(nonExistent, nullptr);
 }
+
+TEST_F(ASTQueryTest, FrameworkFallbackKeepsQualifier) {
+  // Not found in the framework, the lookup retries in the root namespace.
+  EXPECT_NE(ASTQuery::findDeclarationByName("QueryTest", {}, tree, {},
+                                            "NoSuchFramework"),
+            nullptr);
+  // The retry keeps the qualifier: Pkg::QueryTest is not the root QueryTest.
+  EXPECT_EQ(ASTQuery::findDeclarationByName("Pkg::QueryTest", {}, tree, {},
+                                            "NoSuchFramework"),
+            nullptr);
+  EXPECT_EQ(ASTQuery::findDeclarationByName("QueryTest", {}, tree, {"Pkg"},
+                                            "NoSuchFramework"),
+            nullptr);
+}
+
+TEST(ASTQuery, GeneratorRangeSize) {
+  EXPECT_EQ(ASTQuery::generatorRangeSize(0, 8, 1), 9);
+  EXPECT_EQ(ASTQuery::generatorRangeSize(0, 8, 2), 5);
+  EXPECT_EQ(ASTQuery::generatorRangeSize(4, 4, 1), 1);
+  EXPECT_EQ(ASTQuery::generatorRangeSize(8, 0, 1), 0); // counts up: empty
+  EXPECT_EQ(ASTQuery::generatorRangeSize(8, 0, -1), 9);
+  EXPECT_EQ(ASTQuery::generatorRangeSize(8, 0, -3), 3); // 8, 5, 2
+  EXPECT_EQ(ASTQuery::generatorRangeSize(0, 8, 0), 0);
+}
