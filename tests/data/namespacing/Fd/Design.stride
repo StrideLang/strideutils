@@ -1,0 +1,17 @@
+package Fd::Design
+
+import Fd::Helper as H
+# Outside Fd/: loaded only through this file's own import
+import Util::Scale as U
+
+module Design {
+    ports: [
+        mainInputPort InPort { entity: Input }
+        mainOutputPort OutPort { entity: Output }
+    ]
+    entities: [
+        signal Input { type: Real domain: OutPort.domain }
+        signal Output { type: Real domain: OutPort.domain }
+    ]
+    streams: [ Input >> H::Twice() >> U::Triple() >> Output; ]
+}

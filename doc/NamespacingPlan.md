@@ -202,6 +202,29 @@ expressions in `CodeAnalysis::processStreamNode`, fixed with Phase 2.
 Exit: `import Dsp` lets a file call `Dsp::Dynamics::Compressor` with no further
 imports; library files compile on their own.
 
+**Phase 3 result (2026-11-20).** Items 2 and 3 already held after Phase 2:
+the root load reads the whole library, a barrel's own imports were loaded by
+`loadImport`, and calls resolve through the calling declaration's `_imports`.
+`import Dsp` then `Dsp::Dynamics::Limiter::Fast()` works. Two gaps remained,
+both for local files, and are fixed in `StrideLibrary::loadImport`:
+
+- Importing a directory (`import Fd` for `Fd/`) did not load the imports of
+  the files in it, so a call from `Fd/Design.stride` to a file outside `Fd/`
+  was never resolved (and the domain silently output 0).
+  `loadImportsOfFile` now reads each file's `import` lines, skipping the
+  directory itself and its members.
+- Two files importing each other recursed until the stack overflowed.
+  `m_loading` holds the imports being loaded; an import that comes back to
+  one of them is skipped.
+
+Tests: `Namespacing.DirectoryImportLoadsEachFilesImports`,
+`Namespacing.ImportCycleTerminates`. strideutils 96/96, stridegen 92/92,
+stridejit 307/307, libgame `Reader.*`/`Tutorials.*` 41/41, library 136/136
+(Release, with other sessions' uncommitted changes in the tree).
+
+Open: a call to a declaration that never resolved compiles to a silent zero
+instead of an error. Not checked: compiling a library file on its own.
+
 ### Phase 4 - Distinct identity in codegen
 
 1. Mangle generated function and state names with the canonical path (B7).

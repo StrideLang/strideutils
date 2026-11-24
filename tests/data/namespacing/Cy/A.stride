@@ -1,0 +1,15 @@
+package Cy::A
+
+import Cy::B as CB
+
+module Fa {
+    ports: [
+        mainInputPort InPort { entity: Input }
+        mainOutputPort OutPort { entity: Output }
+    ]
+    entities: [
+        signal Input { type: Real domain: OutPort.domain }
+        signal Output { type: Real domain: OutPort.domain }
+    ]
+    streams: [ Input >> CB::Fb() >> Output; ]
+}

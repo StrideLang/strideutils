@@ -1,0 +1,13 @@
+package Util::Scale
+
+module Triple {
+    ports: [
+        mainInputPort InPort { entity: Input }
+        mainOutputPort OutPort { entity: Output }
+    ]
+    entities: [
+        signal Input { type: Real domain: OutPort.domain }
+        signal Output { type: Real domain: OutPort.domain }
+    ]
+    streams: [ Input * 3.0 >> Output; ]
+}

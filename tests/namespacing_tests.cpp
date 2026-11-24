@@ -198,3 +198,30 @@ TEST(Namespacing, FullImportPathResolves) {
   EXPECT_EQ(calls[0]->getNamespaceList(), kPkgInner);
   EXPECT_TRUE(ASTQuery::findDeclarationByName("Twice", {}, tree, kPkgInner));
 }
+
+TEST(Namespacing, DirectoryImportLoadsEachFilesImports) {
+  // import Fd;  In >> Fd::Design::Design() >> Out;
+  // Fd/Design.stride imports Fd::Helper (in the same directory) and
+  // Util::Scale (outside it). Importing the directory must load the imports
+  // of each file in it, so Design's call to U::Triple resolves.
+  auto tree = preprocessed(TESTS_SOURCE_DIR "namespacing/dirimport.stride");
+  ASSERT_TRUE(tree);
+
+  auto calls = rootCalls(tree);
+  ASSERT_EQ(calls.size(), 1u);
+  EXPECT_EQ(calls[0]->getNamespaceList(),
+            (std::vector<std::string>{"Fd", "Design"}));
+  EXPECT_TRUE(ASTQuery::findDeclarationByName("Twice", {}, tree,
+                                              {"Fd", "Helper"}));
+  EXPECT_TRUE(ASTQuery::findDeclarationByName("Triple", {}, tree,
+                                              {"Util", "Scale"}));
+}
+
+TEST(Namespacing, ImportCycleTerminates) {
+  // Cy/A.stride imports Cy::B, which imports Cy::A back.
+  auto tree = preprocessed(TESTS_SOURCE_DIR "namespacing/cycle.stride");
+  ASSERT_TRUE(tree);
+
+  EXPECT_TRUE(ASTQuery::findDeclarationByName("Fa", {}, tree, {"Cy", "A"}));
+  EXPECT_TRUE(ASTQuery::findDeclarationByName("Fb", {}, tree, {"Cy", "B"}));
+}

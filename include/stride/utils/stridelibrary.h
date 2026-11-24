@@ -25,7 +25,9 @@
 #ifndef STRIDELIBRARY_HPP
 #define STRIDELIBRARY_HPP
 
+#include <filesystem>
 #include <map>
+#include <set>
 #include <vector>
 
 #include "stride/parser/declarationnode.h"
@@ -61,8 +63,17 @@ private:
 
   void readLibrary(std::string rootDir);
 
+  // Loads the `import` lines of `filePath` (a file inside the import
+  // `importName`), skipping imports of `importName` itself or of its members.
+  void loadImportsOfFile(const std::filesystem::path &filePath,
+                         const std::string &importName);
+
   std::vector<LibraryTree>
       m_libraryTrees; // List of root and imported library trees
+
+  // Imports whose loading has started and not finished: an import that comes
+  // back to one of them (a cycle) is skipped instead of recursing.
+  std::set<std::string> m_loading;
 
   std::string m_libraryPath;
 

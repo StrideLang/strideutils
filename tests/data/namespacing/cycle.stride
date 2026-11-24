@@ -1,0 +1,3 @@
+import Cy::A as CA
+
+In >> CA::Fa() >> Out;

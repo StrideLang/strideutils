@@ -1,0 +1,16 @@
+package Cy::B
+
+# Imports Cy::A back: loading must not recurse forever
+import Cy::A as CA
+
+module Fb {
+    ports: [
+        mainInputPort InPort { entity: Input }
+        mainOutputPort OutPort { entity: Output }
+    ]
+    entities: [
+        signal Input { type: Real domain: OutPort.domain }
+        signal Output { type: Real domain: OutPort.domain }
+    ]
+    streams: [ Input * 5.0 >> Output; ]
+}

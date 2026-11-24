@@ -94,6 +94,17 @@ std::vector<ASTNode> StrideLibrary::loadImport(std::string importName,
       return existing.nodes;
     }
   }
+  // A file that imports, directly or not, the file being loaded: its
+  // declarations are already on their way into m_libraryTrees.
+  if (!importName.empty() && !m_loading.insert(importName).second) {
+    return {};
+  }
+  struct LoadingGuard {
+    std::set<std::string> &loading;
+    const std::string &name;
+    ~LoadingGuard() { loading.erase(name); }
+  } loadingGuard{m_loading, importName};
+
   // Normalize importName: replace "::" with "/"
   std::string normalized = importName;
   size_t pos = 0;
@@ -184,12 +195,19 @@ std::vector<ASTNode> StrideLibrary::loadImport(std::string importName,
     }
   };
   auto loadDirectory = [&](const std::filesystem::path &dirPath) {
+    std::set<std::string> files;
     for (const auto &dNode : ASTFunctions::loadAllInDirectory(dirPath.string())) {
       if (dNode->getNodeType() == AST::Declaration ||
           dNode->getNodeType() == AST::ArrayDeclaration) {
         ASTFunctions::prefixSourcePath(dNode, importName);
         newNodes.push_back(dNode);
+        files.insert(dNode->getFilename());
       }
+    }
+    // loadAllInDirectory returns declarations only, so each file's own
+    // imports are read here (B5: transitive imports).
+    for (const auto &file : files) {
+      loadImportsOfFile(file, importName);
     }
   };
 
@@ -219,6 +237,30 @@ std::vector<ASTNode> StrideLibrary::loadImport(std::string importName,
     m_libraryTrees.push_back(LibraryTree{importName, importAs, newNodes, {}});
   }
   return newNodes;
+}
+
+void StrideLibrary::loadImportsOfFile(const std::filesystem::path &filePath,
+                                      const std::string &importName) {
+  if (filePath.empty() || !std::filesystem::exists(filePath)) {
+    return;
+  }
+  ASTNode fileTree = CacheManager::instance().loadCachedAST(filePath);
+  if (!fileTree) {
+    fileTree = AST::parseFile(filePath.string().c_str(), nullptr);
+    if (!fileTree) {
+      return;
+    }
+    CacheManager::instance().saveCachedAST(filePath, fileTree);
+  }
+  for (const auto &import : ASTQuery::getImportNodes(fileTree)) {
+    std::string path = ASTQuery::getImportPath(import);
+    // The directory being imported, or a file in it: already loading.
+    if (path.empty() || path == importName ||
+        path.rfind(importName + "::", 0) == 0) {
+      continue;
+    }
+    loadImport(path, import->importAlias());
+  }
 }
 
 bool StrideLibrary::isValidProperty(std::shared_ptr<PropertyNode> property,
