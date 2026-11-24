@@ -111,9 +111,26 @@ findReferencedDecl(const ASTNode &node, const ScopeStack &scopeStack,
   std::vector<std::string> namespaces = node->getNamespaceList();
   namespaces.insert(namespaces.begin(), parentNamespace.begin(),
                     parentNamespace.end());
-  return ASTQuery::findDeclarationByName(ASTQuery::getNodeName(node),
-                                         scopeStack, tree, namespaces,
-                                         framework);
+  auto decl = ASTQuery::findDeclarationByName(ASTQuery::getNodeName(node),
+                                            scopeStack, tree, namespaces,
+                                            framework);
+  std::set<const void *> visited;
+  while (decl && decl->getEntityType() == "alias" &&
+         visited.insert(decl.get()).second) {
+    auto target = decl->getPropertyValue("entity");
+    if (!target || (target->getNodeType() != AST::Entity &&
+                    target->getNodeType() != AST::Array)) {
+      break;
+    }
+    auto next = ASTQuery::findDeclarationByName(
+        ASTQuery::getNodeName(target), scopeStack, tree,
+        target->getNamespaceList(), framework);
+    if (!next) {
+      break;
+    }
+    decl = next;
+  }
+  return decl;
 }
 
 // The type a declaration is an instance of; a type is its own type.
