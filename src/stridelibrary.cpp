@@ -94,173 +94,26 @@ std::vector<ASTNode> StrideLibrary::loadImport(std::string importName,
       return existing.nodes;
     }
   }
-  // A file that imports, directly or not, the file being loaded: its
-  // declarations are already on their way into m_libraryTrees.
-  if (!importName.empty() && !m_loading.insert(importName).second) {
-    return {};
-  }
-  struct LoadingGuard {
-    std::set<std::string> &loading;
-    const std::string &name;
-    ~LoadingGuard() { loading.erase(name); }
-  } loadingGuard{m_loading, importName};
-
-  // Normalize importName: replace "::" with "/"
-  std::string normalized = importName;
-  size_t pos = 0;
-  while ((pos = normalized.find("::", pos)) != std::string::npos) {
-    normalized.replace(pos, 2, "/");
-    pos += 1;
-  }
-
-  std::vector<ASTNode> newNodes;
-
-  if (normalized.empty()) {
-    // Root library load
-    if (!m_libraryPath.empty() && std::filesystem::exists(m_libraryPath) &&
-        std::filesystem::is_directory(m_libraryPath)) {
-      newNodes = ASTFunctions::loadAllInDirectory(m_libraryPath);
-      for (const auto &node : newNodes) {
-        ASTFunctions::checkPackageLocation(node);
-      }
+  std::vector<std::string> searchPaths;
+  if (importName.empty()) {
+    if (!m_libraryPath.empty()) {
+      searchPaths.push_back(m_libraryPath);
     }
-    if (!newNodes.empty()) {
-      m_libraryTrees.push_back(LibraryTree{importName, importAs, newNodes, {}});
-    }
-    return newNodes;
-  }
-
-  std::vector<std::string> searchPaths = m_includePaths;
-  if (!m_libraryPath.empty()) {
-    searchPaths.push_back(m_libraryPath);
-  }
-
-  auto loadOrParseFile = [](const std::filesystem::path &filePath) -> ASTNode {
-    if (auto cached = CacheManager::instance().loadCachedAST(filePath)) {
-      return cached;
-    }
-    auto parsed = AST::parseFile(filePath.string().c_str(), nullptr);
-    if (parsed) {
-      CacheManager::instance().saveCachedAST(filePath, parsed);
-    }
-    return parsed;
-  };
-
-  // A declaration's namespace is its file's `package` path (or what
-  // loadAllInDirectory assigned). An `as` alias does not change it: the
-  // importing file's alias table maps the alias to this import's path
-  // (ASTFunctions::canonicalizeQualifier).
-  auto loadFile = [&](const std::filesystem::path &filePath) {
-    auto fileTree = loadOrParseFile(filePath);
-    if (!fileTree) {
-      return;
-    }
-    ASTFunctions::tagSourceFile(fileTree, importName);
-    for (const auto &subImport : ASTQuery::getImportNodes(fileTree)) {
-      std::string subImportName = ASTQuery::getImportPath(subImport);
-      std::string subImportAlias = subImport->importAlias();
-      if (!subImportName.empty() && subImportName != importName) {
-        loadImport(subImportName, subImportAlias);
-      }
-    }
-    auto packageNodes = ASTQuery::getPackageNodes(fileTree);
-    std::vector<std::string> pkgSegs;
-    if (!packageNodes.empty()) {
-      pkgSegs = packageNodes[0]->packageSegments();
-    }
-    if (pkgSegs.empty() && importName.find("::") != std::string::npos) {
-      size_t start = 0;
-      while (start < importName.size()) {
-        size_t sep = importName.find("::", start);
-        if (sep == std::string::npos) {
-          pkgSegs.push_back(importName.substr(start));
-          break;
-        }
-        pkgSegs.push_back(importName.substr(start, sep - start));
-        start = sep + 2;
-      }
-    }
-    for (const auto &child : fileTree->getChildren()) {
-      if (child->getNodeType() == AST::Declaration ||
-          child->getNodeType() == AST::ArrayDeclaration) {
-        if (!pkgSegs.empty() && !child->getCompilerProperty("namespaceTree")) {
-          for (const auto &seg : pkgSegs) {
-            child->appendToPropertyValue(
-                "namespaceTree",
-                std::make_shared<ValueNode>(seg, __FILE__, __LINE__));
-          }
-        }
-        newNodes.push_back(child);
-      }
-    }
-  };
-  auto loadDirectory = [&](const std::filesystem::path &dirPath) {
-    std::set<std::string> files;
-    for (const auto &dNode : ASTFunctions::loadAllInDirectory(dirPath.string())) {
-      if (dNode->getNodeType() == AST::Declaration ||
-          dNode->getNodeType() == AST::ArrayDeclaration) {
-        ASTFunctions::prefixSourcePath(dNode, importName);
-        newNodes.push_back(dNode);
-        files.insert(dNode->getFilename());
-      }
-    }
-    // loadAllInDirectory returns declarations only, so each file's own
-    // imports are read here (B5: transitive imports).
-    for (const auto &file : files) {
-      loadImportsOfFile(file, importName);
-    }
-  };
-
-  for (const auto &includePath : searchPaths) {
-    std::filesystem::path p = includePath;
-    std::filesystem::path fileCandidate = p / (normalized + ".stride");
-    std::filesystem::path dirCandidate = p / normalized;
-
-    bool fileExists = std::filesystem::exists(fileCandidate) &&
-                      std::filesystem::is_regular_file(fileCandidate);
-    bool dirExists = std::filesystem::exists(dirCandidate) &&
-                     std::filesystem::is_directory(dirCandidate);
-
-    if (fileExists || dirExists) {
-      // Package Root Model: a barrel file and/or a directory of sub-modules
-      if (fileExists) {
-        loadFile(fileCandidate);
-      }
-      if (dirExists) {
-        loadDirectory(dirCandidate);
-      }
-      break;
+  } else {
+    searchPaths = m_includePaths;
+    if (!m_libraryPath.empty()) {
+      searchPaths.push_back(m_libraryPath);
     }
   }
-
+  auto newNodes = loadNodesFromPaths(
+      importName, searchPaths, m_loading,
+      [this](const std::string &subImport, const std::string &subAlias) {
+        loadImport(subImport, subAlias);
+      });
   if (!newNodes.empty()) {
     m_libraryTrees.push_back(LibraryTree{importName, importAs, newNodes, {}});
   }
   return newNodes;
-}
-
-void StrideLibrary::loadImportsOfFile(const std::filesystem::path &filePath,
-                                      const std::string &importName) {
-  if (filePath.empty() || !std::filesystem::exists(filePath)) {
-    return;
-  }
-  ASTNode fileTree = CacheManager::instance().loadCachedAST(filePath);
-  if (!fileTree) {
-    fileTree = AST::parseFile(filePath.string().c_str(), nullptr);
-    if (!fileTree) {
-      return;
-    }
-    CacheManager::instance().saveCachedAST(filePath, fileTree);
-  }
-  for (const auto &import : ASTQuery::getImportNodes(fileTree)) {
-    std::string path = ASTQuery::getImportPath(import);
-    // The directory being imported, or a file in it: already loading.
-    if (path.empty() || path == importName ||
-        path.rfind(importName + "::", 0) == 0) {
-      continue;
-    }
-    loadImport(path, import->importAlias());
-  }
 }
 
 bool StrideLibrary::isValidProperty(std::shared_ptr<PropertyNode> property,
@@ -323,4 +176,161 @@ void StrideLibrary::readLibrary(std::string rootDir) {
   m_libraryPath = rootDir + basepath;
 
   loadImport("", "");
+}
+
+
+std::vector<ASTNode> StrideLibrary::loadNodesFromPaths(
+    const std::string &importName,
+    const std::vector<std::string> &searchPaths, std::set<std::string> &loading,
+    const std::function<void(const std::string &, const std::string &)>
+        &onSubImport) {
+  if (!importName.empty() && !loading.insert(importName).second) {
+    return {};
+  }
+  struct LoadingGuard {
+    std::set<std::string> &loadingSet;
+    const std::string &name;
+    ~LoadingGuard() {
+      if (!name.empty()) {
+        loadingSet.erase(name);
+      }
+    }
+  } loadingGuard{loading, importName};
+
+  std::string normalized = importName;
+  size_t pos = 0;
+  while ((pos = normalized.find("::", pos)) != std::string::npos) {
+    normalized.replace(pos, 2, "/");
+    pos += 1;
+  }
+
+  std::vector<ASTNode> newNodes;
+  auto loadOrParseFile = [](const std::filesystem::path &filePath) -> ASTNode {
+    if (auto cached = CacheManager::instance().loadCachedAST(filePath)) {
+      return cached;
+    }
+    auto parsed = AST::parseFile(filePath.string().c_str(), nullptr);
+    if (parsed) {
+      CacheManager::instance().saveCachedAST(filePath, parsed);
+    }
+    return parsed;
+  };
+
+  if (normalized.empty()) {
+    for (const auto &basePath : searchPaths) {
+      if (!basePath.empty() && std::filesystem::exists(basePath) &&
+          std::filesystem::is_directory(basePath)) {
+        newNodes = ASTFunctions::loadAllInDirectory(basePath);
+        for (const auto &node : newNodes) {
+          ASTFunctions::checkPackageLocation(node);
+        }
+        break;
+      }
+    }
+    return newNodes;
+  }
+
+  auto processFileImports = [&](const std::filesystem::path &filePath,
+                                const std::string &ownerImport) {
+    if (!onSubImport || filePath.empty() ||
+        !std::filesystem::exists(filePath)) {
+      return;
+    }
+    auto fileTree = loadOrParseFile(filePath);
+    if (!fileTree) {
+      return;
+    }
+    for (const auto &subImport : ASTQuery::getImportNodes(fileTree)) {
+      std::string subImportName = ASTQuery::getImportPath(subImport);
+      if (subImportName.empty() || subImportName == ownerImport ||
+          subImportName.rfind(ownerImport + "::", 0) == 0) {
+        continue;
+      }
+      onSubImport(subImportName, subImport->importAlias());
+    }
+  };
+
+  auto loadFile = [&](const std::filesystem::path &filePath) {
+    auto fileTree = loadOrParseFile(filePath);
+    if (!fileTree) {
+      return;
+    }
+    ASTFunctions::tagSourceFile(fileTree, importName);
+    if (onSubImport) {
+      for (const auto &subImport : ASTQuery::getImportNodes(fileTree)) {
+        std::string subImportName = ASTQuery::getImportPath(subImport);
+        if (!subImportName.empty() && subImportName != importName) {
+          onSubImport(subImportName, subImport->importAlias());
+        }
+      }
+    }
+    auto packageNodes = ASTQuery::getPackageNodes(fileTree);
+    std::vector<std::string> pkgSegs;
+    if (!packageNodes.empty()) {
+      pkgSegs = packageNodes[0]->packageSegments();
+    }
+    if (pkgSegs.empty() && importName.find("::") != std::string::npos) {
+      size_t start = 0;
+      while (start < importName.size()) {
+        size_t sep = importName.find("::", start);
+        if (sep == std::string::npos) {
+          pkgSegs.push_back(importName.substr(start));
+          break;
+        }
+        pkgSegs.push_back(importName.substr(start, sep - start));
+        start = sep + 2;
+      }
+    }
+    for (const auto &child : fileTree->getChildren()) {
+      if (child && (child->getNodeType() == AST::Declaration ||
+                    child->getNodeType() == AST::ArrayDeclaration)) {
+        if (!pkgSegs.empty() && !child->getCompilerProperty("namespaceTree")) {
+          for (const auto &seg : pkgSegs) {
+            child->appendToPropertyValue(
+                "namespaceTree",
+                std::make_shared<ValueNode>(seg, __FILE__, __LINE__));
+          }
+        }
+        newNodes.push_back(child);
+      }
+    }
+  };
+
+  auto loadDirectory = [&](const std::filesystem::path &dirPath) {
+    std::set<std::string> files;
+    for (const auto &dNode : ASTFunctions::loadAllInDirectory(dirPath.string())) {
+      if (dNode && (dNode->getNodeType() == AST::Declaration ||
+                    dNode->getNodeType() == AST::ArrayDeclaration)) {
+        ASTFunctions::prefixSourcePath(dNode, importName);
+        newNodes.push_back(dNode);
+        files.insert(dNode->getFilename());
+      }
+    }
+    for (const auto &file : files) {
+      processFileImports(file, importName);
+    }
+  };
+
+  for (const auto &includePath : searchPaths) {
+    std::filesystem::path p = includePath;
+    std::filesystem::path fileCandidate = p / (normalized + ".stride");
+    std::filesystem::path dirCandidate = p / normalized;
+
+    bool fileExists = std::filesystem::exists(fileCandidate) &&
+                      std::filesystem::is_regular_file(fileCandidate);
+    bool dirExists = std::filesystem::exists(dirCandidate) &&
+                     std::filesystem::is_directory(dirCandidate);
+
+    if (fileExists || dirExists) {
+      if (fileExists) {
+        loadFile(fileCandidate);
+      }
+      if (dirExists) {
+        loadDirectory(dirCandidate);
+      }
+      break;
+    }
+  }
+
+  return newNodes;
 }

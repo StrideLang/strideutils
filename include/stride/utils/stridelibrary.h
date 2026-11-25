@@ -26,6 +26,7 @@
 #define STRIDELIBRARY_HPP
 
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <set>
 #include <vector>
@@ -56,17 +57,22 @@ public:
 
   std::vector<ASTNode> loadImport(std::string importName, std::string importAs);
 
+  // Loads an import relative to `searchPaths` (first matching path wins),
+  // guarding against cycles via `loading` and recursively resolving file
+  // imports via `onSubImport` when provided.
+  static std::vector<ASTNode> loadNodesFromPaths(
+      const std::string &importName,
+      const std::vector<std::string> &searchPaths,
+      std::set<std::string> &loading,
+      const std::function<void(const std::string &, const std::string &)>
+          &onSubImport = {});
+
 private:
   bool isValidProperty(std::shared_ptr<PropertyNode> property,
                        DeclarationNode *type);
   std::vector<DeclarationNode *> getParentTypes(DeclarationNode *type);
 
   void readLibrary(std::string rootDir);
-
-  // Loads the `import` lines of `filePath` (a file inside the import
-  // `importName`), skipping imports of `importName` itself or of its members.
-  void loadImportsOfFile(const std::filesystem::path &filePath,
-                         const std::string &importName);
 
   std::vector<LibraryTree>
       m_libraryTrees; // List of root and imported library trees

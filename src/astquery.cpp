@@ -2493,3 +2493,913 @@ bool DataTypes::untypedLiteralTakes(const ValueNode &literal,
   }
   return info.isNumeric() && literalFits(literal, info);
 }
+
+
+// Generic name, text, property, and traversal helpers -----------------------
+
+std::string ASTQuery::getQualifiedName(const ASTNode &node) {
+  if (!node) {
+    return {};
+  }
+  std::string base = getNodeName(node);
+  if (base.empty()) {
+    return {};
+  }
+  std::string prefix;
+  for (const auto &ns : node->getNamespaceList()) {
+    if (!ns.empty()) {
+      prefix += ns + "::";
+    }
+  }
+  return prefix + base;
+}
+
+std::string ASTQuery::valueText(const ASTNode &node) {
+  if (!node) {
+    return {};
+  }
+  switch (node->getNodeType()) {
+  case AST::String:
+    return std::static_pointer_cast<ValueNode>(node)->getStringValue();
+  case AST::Int:
+  case AST::Real:
+    return std::static_pointer_cast<ValueNode>(node)->toString();
+  case AST::Switch:
+    return std::static_pointer_cast<ValueNode>(node)->getSwitchValue() ? "on"
+                                                                       : "off";
+  case AST::Declaration:
+  case AST::ArrayDeclaration:
+    return std::static_pointer_cast<DeclarationNode>(node)->getName();
+  case AST::Entity:
+  case AST::Array:
+  case AST::Function:
+    return getNodeName(node);
+  default:
+    return {};
+  }
+}
+
+std::string ASTQuery::stringProperty(const ASTNode &node,
+                                     const std::string &name,
+                                     const std::string &defaultValue) {
+  if (!node || (node->getNodeType() != AST::Declaration &&
+                node->getNodeType() != AST::ArrayDeclaration)) {
+    return defaultValue;
+  }
+  auto prop = std::static_pointer_cast<DeclarationNode>(node)->getPropertyValue(
+      name);
+  auto text = valueText(prop);
+  return text.empty() ? defaultValue : text;
+}
+
+std::optional<int64_t> ASTQuery::intProperty(const ASTNode &node,
+                                             const std::string &name) {
+  if (!node || (node->getNodeType() != AST::Declaration &&
+                node->getNodeType() != AST::ArrayDeclaration)) {
+    return std::nullopt;
+  }
+  auto prop = std::static_pointer_cast<DeclarationNode>(node)->getPropertyValue(
+      name);
+  if (prop && prop->getNodeType() == AST::Int) {
+    return std::static_pointer_cast<ValueNode>(prop)->getIntValue();
+  }
+  return std::nullopt;
+}
+
+std::optional<bool> ASTQuery::switchProperty(const ASTNode &node,
+                                             const std::string &name) {
+  if (!node || (node->getNodeType() != AST::Declaration &&
+                node->getNodeType() != AST::ArrayDeclaration)) {
+    return std::nullopt;
+  }
+  auto prop = std::static_pointer_cast<DeclarationNode>(node)->getPropertyValue(
+      name);
+  if (prop && prop->getNodeType() == AST::Switch) {
+    return std::static_pointer_cast<ValueNode>(prop)->getSwitchValue();
+  }
+  return std::nullopt;
+}
+
+std::vector<std::string> ASTQuery::nameListProperty(const ASTNode &node,
+                                                    const std::string &name) {
+  std::vector<std::string> names;
+  if (!node || (node->getNodeType() != AST::Declaration &&
+                node->getNodeType() != AST::ArrayDeclaration)) {
+    return names;
+  }
+  auto value =
+      std::static_pointer_cast<DeclarationNode>(node)->getPropertyValue(name);
+  if (!value || value->getNodeType() == AST::None) {
+    return names;
+  }
+  if (value->getNodeType() == AST::List) {
+    for (const auto &item : value->getChildren()) {
+      auto text = valueText(item);
+      if (!text.empty()) {
+        names.push_back(text);
+      }
+    }
+  } else {
+    auto text = valueText(value);
+    if (!text.empty()) {
+      names.push_back(text);
+    }
+  }
+  return names;
+}
+
+std::shared_ptr<DeclarationNode>
+ASTQuery::asAnonymousRecord(const ASTNode &node) {
+  if (!node || node->getNodeType() != AST::Declaration) {
+    return nullptr;
+  }
+  auto decl = std::static_pointer_cast<DeclarationNode>(node);
+  const auto &name = decl->getName();
+  // Anonymous records (untyped `{ ... }` or typed `gpioCapabilities { ... }`)
+  // have an empty name or a synthesized `___Anonymous___<n>` name.
+  if (name.empty() || name.rfind("___Anonymous___", 0) == 0) {
+    return decl;
+  }
+  return nullptr;
+}
+
+ASTNode ASTQuery::recordValue(const ASTNode &record, const std::string &key) {
+  auto decl = asAnonymousRecord(record);
+  return decl ? decl->getPropertyValue(key) : nullptr;
+}
+
+std::vector<ASTNode>
+ASTQuery::getStreamNodes(const std::shared_ptr<StreamNode> &stream) {
+  std::vector<ASTNode> nodes;
+  if (!stream) {
+    return nodes;
+  }
+  StreamNodeIterator it(stream);
+  while (it.hasNext()) {
+    nodes.push_back(it.next());
+  }
+  return nodes;
+}
+
+void ASTQuery::forEachScopedNode(
+    const ASTNode &root,
+    const std::function<void(const ASTNode &, const ScopeStack &)> &fn,
+    ScopeStack scope) {
+  if (!root || !fn) {
+    return;
+  }
+  auto visitDecl = [&](const std::shared_ptr<DeclarationNode> &decl,
+                       auto &selfRef) -> void {
+    fn(decl, scope);
+    auto entitiesNode = decl->getPropertyValue("entities");
+    std::vector<ASTNode> entityChildren =
+        entitiesNode ? entitiesNode->getChildren() : std::vector<ASTNode>{};
+    scope.push_back({decl, entityChildren});
+    struct ScopePopGuard {
+      ScopeStack &s;
+      ~ScopePopGuard() { s.pop_back(); }
+    } popGuard{scope};
+
+    if (entitiesNode) {
+      for (const auto &ent : entitiesNode->getChildren()) {
+        if (!ent) {
+          continue;
+        }
+        if (ent->getNodeType() == AST::Declaration ||
+            ent->getNodeType() == AST::ArrayDeclaration) {
+          selfRef(std::static_pointer_cast<DeclarationNode>(ent), selfRef);
+        } else {
+          fn(ent, scope);
+        }
+      }
+    }
+    auto streamBlocks = getContainedStreamEntities(decl, scope, nullptr);
+    for (const auto &sb : streamBlocks) {
+      for (const auto &st : sb.streams) {
+        if (st) {
+          fn(st, scope);
+        }
+      }
+    }
+  };
+
+  if (root->getNodeType() == AST::Declaration ||
+      root->getNodeType() == AST::ArrayDeclaration) {
+    visitDecl(std::static_pointer_cast<DeclarationNode>(root), visitDecl);
+    return;
+  }
+
+  for (const auto &child : root->getChildren()) {
+    if (!child) {
+      continue;
+    }
+    if (child->getNodeType() == AST::Declaration ||
+        child->getNodeType() == AST::ArrayDeclaration) {
+      visitDecl(std::static_pointer_cast<DeclarationNode>(child), visitDecl);
+    } else {
+      fn(child, scope);
+    }
+  }
+}
+
+std::shared_ptr<DeclarationNode> ASTQuery::findDeclarationInTreeOrImports(
+    const std::string &name, const ASTNode &tree,
+    const std::map<std::string, std::vector<ASTNode>> &importTrees,
+    const std::vector<std::string> &namespaces,
+    const std::string &framework) {
+  if (tree) {
+    if (auto found = findDeclarationByName(name, ScopeStack(), tree, namespaces,
+                                           framework)) {
+      return found;
+    }
+  }
+  for (const auto &[ns, nodes] : importTrees) {
+    ScopeStack importScope;
+    importScope.push_back({nullptr, nodes});
+    if (auto found = findDeclarationByName(name, importScope, nullptr,
+                                           namespaces, framework)) {
+      return found;
+    }
+  }
+  return nullptr;
+}
+
+std::vector<ASTNode> ASTQuery::getReferencedEntities(const ASTNode &node) {
+  std::vector<ASTNode> refs;
+  if (!node) {
+    return refs;
+  }
+  switch (node->getNodeType()) {
+  case AST::Entity:
+    refs.push_back(node);
+    break;
+  case AST::Array: {
+    refs.push_back(node);
+    auto arr = std::static_pointer_cast<ArrayNode>(node);
+    if (arr->index()) {
+      for (const auto &idxChild : arr->index()->getChildren()) {
+        auto sub = getReferencedEntities(idxChild);
+        refs.insert(refs.end(), sub.begin(), sub.end());
+      }
+    }
+    break;
+  }
+  case AST::MemberAccess: {
+    auto ma = std::static_pointer_cast<MemberAccessNode>(node);
+    if (!ma->getEntity().empty()) {
+      refs.push_back(node);
+    }
+    break;
+  }
+  case AST::List:
+  case AST::Expression:
+    for (const auto &child : node->getChildren()) {
+      auto sub = getReferencedEntities(child);
+      refs.insert(refs.end(), sub.begin(), sub.end());
+    }
+    break;
+  default:
+    break;
+  }
+  return refs;
+}
+
+// Pure AST domain, instance, port, and storage queries ----------------------
+
+std::shared_ptr<DeclarationNode>
+ASTQuery::findDomainDeclaration(const std::string &domainName,
+                                const std::string &framework,
+                                const ASTNode &tree) {
+  if (!tree) {
+    return nullptr;
+  }
+  std::string targetName = domainName;
+  std::string targetFramework = framework;
+  auto separatorIndex = targetName.find("::");
+  if (separatorIndex != std::string::npos) {
+    std::string prefixFw = targetName.substr(0, separatorIndex);
+    targetName = targetName.substr(separatorIndex + 2);
+    if (!targetFramework.empty() && prefixFw != targetFramework) {
+      LOG_ERROR() << "Domain framework mismatch: '" << prefixFw << "' vs '"
+                  << targetFramework << "'" << std::endl;
+      return nullptr;
+    }
+    if (targetFramework.empty()) {
+      targetFramework = prefixFw;
+    }
+  }
+
+  for (const ASTNode &node : tree->getChildren()) {
+    if (!node || node->getNodeType() != AST::Declaration) {
+      continue;
+    }
+    auto decl = std::static_pointer_cast<DeclarationNode>(node);
+    if (decl->getEntityType() != "_domainDefinition" &&
+        decl->getEntityType() != "gameDefinition") {
+      continue;
+    }
+    if (decl->getName() != targetName) {
+      continue;
+    }
+    auto domainDeclFramework = decl->getCompilerProperty("framework");
+    if (domainDeclFramework &&
+        domainDeclFramework->getNodeType() == AST::String) {
+      if (targetFramework ==
+          std::static_pointer_cast<ValueNode>(domainDeclFramework)
+              ->getStringValue()) {
+        return decl;
+      }
+    }
+    if (targetFramework.empty()) {
+      return decl;
+    }
+  }
+  return nullptr;
+}
+
+std::shared_ptr<DeclarationNode>
+ASTQuery::findDomainDeclaration(const std::string &domainId,
+                                const ASTNode &tree) {
+  if (!tree) {
+    return nullptr;
+  }
+  std::string domainFramework;
+  std::string domainName = domainId;
+  auto separatorIndex = domainName.find("::");
+  if (separatorIndex != std::string::npos) {
+    domainFramework = domainName.substr(0, separatorIndex);
+    domainName = domainName.substr(separatorIndex + 2);
+  }
+  auto trimmedDomain = domainName.substr(0, domainName.find(':'));
+  return findDomainDeclaration(trimmedDomain, domainFramework, tree);
+}
+
+namespace {
+std::string formatDomainIdFromDecl(
+    const std::shared_ptr<DeclarationNode> &domainDeclaration,
+    const ASTNode &domainNode, const ScopeStack &scopeStack,
+    const ASTNode &tree) {
+  if (!domainDeclaration) {
+    return {};
+  }
+  std::string name;
+  if (domainDeclaration->getEntityType() == "_domainDefinition" ||
+      domainDeclaration->getEntityType() == "gameDefinition") {
+    name = domainDeclaration->getName();
+  } else if (domainDeclaration->getEntityType() == "PlatformDomain") {
+    auto domainNameNode = domainDeclaration->getPropertyValue("value");
+    return ASTQuery::getDomainIdentifier(domainNameNode, scopeStack, tree);
+  }
+  auto frameworkNode = domainDeclaration->getCompilerProperty("framework");
+  if (frameworkNode && frameworkNode->getNodeType() == AST::String) {
+    std::string frameworkName =
+        std::static_pointer_cast<ValueNode>(frameworkNode)->getStringValue();
+    if (!frameworkName.empty()) {
+      name = frameworkName + "::" + name;
+    }
+  }
+  if (domainNode) {
+    auto domainInstanceIndex = domainNode->getCompilerProperty("domainInstance");
+    if (domainInstanceIndex &&
+        domainInstanceIndex->getNodeType() == AST::Int) {
+      int index = static_cast<int>(
+          std::static_pointer_cast<ValueNode>(domainInstanceIndex)
+              ->getIntValue());
+      name += ":" + std::to_string(index);
+    }
+  }
+  return name;
+}
+} // namespace
+
+std::string ASTQuery::getDomainIdentifier(const ASTNode &domain,
+                                          const ScopeStack &scopeStack,
+                                          const ASTNode &tree) {
+  if (!domain) {
+    return {};
+  }
+  if (domain->getNodeType() == AST::Entity) {
+    auto domainBlock = std::static_pointer_cast<EntityNode>(domain);
+    std::string framework;
+    if (domainBlock->getScopeLevels() > 0) {
+      framework = domainBlock->getNamespaceList()[0];
+    }
+    auto domainDeclaration =
+        findDomainDeclaration(domainBlock->getName(), framework, tree);
+    return formatDomainIdFromDecl(domainDeclaration, domain, scopeStack, tree);
+  }
+  if (domain->getNodeType() == AST::Array) {
+    auto domainDeclaration = findDeclarationForNode(domain, scopeStack, tree);
+    return formatDomainIdFromDecl(domainDeclaration, domain, scopeStack, tree);
+  }
+  if (domain->getNodeType() == AST::String) {
+    return std::static_pointer_cast<ValueNode>(domain)->getStringValue();
+  }
+  if (domain->getNodeType() == AST::MemberAccess) {
+    auto memberAccess = std::static_pointer_cast<MemberAccessNode>(domain);
+    return memberAccess->getEntity() + "_" + memberAccess->getPropertyName();
+  }
+  return {};
+}
+
+std::string ASTQuery::getParentDomain(const std::string &domainId,
+                                      const ASTNode &tree) {
+  std::string parentDomainId;
+  auto domainDeclaration = findDomainDeclaration(domainId, tree);
+  if (domainDeclaration) {
+    std::string rootNs;
+    if (auto fwProp = domainDeclaration->getCompilerProperty("framework");
+        fwProp && fwProp->getNodeType() == AST::String) {
+      rootNs = std::static_pointer_cast<ValueNode>(fwProp)->getStringValue();
+    }
+    auto parentDomain = domainDeclaration->getPropertyValue("parentDomain");
+    if (parentDomain && parentDomain->getNodeType() != AST::None) {
+      auto parentDomainCopy = parentDomain->deepCopy();
+      if (parentDomainCopy->getScopeLevels() == 0 && !rootNs.empty()) {
+        parentDomainCopy->setRootScope(rootNs);
+      }
+      parentDomainId = getDomainIdentifier(parentDomainCopy, {}, tree);
+      if (parentDomainId == "none") {
+        parentDomainId.clear();
+      }
+    }
+  }
+  return parentDomainId;
+}
+
+std::string ASTQuery::getCommonAncestorDomain(const std::string &domainId1,
+                                              const std::string &domainId2,
+                                              const ASTNode &tree) {
+  if (domainId1.empty() || domainId2.empty()) {
+    return {};
+  }
+  if (domainId1 == domainId2) {
+    return domainId1;
+  }
+
+  auto collectAncestors = [&](const std::string &startId) {
+    std::vector<std::string> ancestors;
+    std::set<std::string> visited;
+    std::string current = startId;
+    while (!current.empty() && visited.insert(current).second) {
+      ancestors.push_back(current);
+      current = getParentDomain(current, tree);
+    }
+    return ancestors;
+  };
+
+  auto parents1 = collectAncestors(domainId1);
+  auto parents2 = collectAncestors(domainId2);
+  for (const auto &d1 : parents1) {
+    for (const auto &d2 : parents2) {
+      if (d1 == d2) {
+        return d1;
+      }
+    }
+  }
+  return {};
+}
+
+double ASTQuery::getDomainDefaultRate(
+    const std::shared_ptr<DeclarationNode> &domainDecl) {
+  if (!domainDecl ||
+      (domainDecl->getEntityType() != "_domainDefinition" &&
+       domainDecl->getEntityType() != "gameDefinition")) {
+    return -1.0;
+  }
+  auto ratePort = domainDecl->getPropertyValue("rate");
+  if (ratePort && (ratePort->getNodeType() == AST::Real ||
+                   ratePort->getNodeType() == AST::Int)) {
+    return std::static_pointer_cast<ValueNode>(ratePort)->toReal();
+  }
+  return -1.0;
+}
+
+std::string ASTQuery::getFrameworkForDomain(std::string domainName,
+                                            const ASTNode &tree) {
+  if (!tree) {
+    return {};
+  }
+  std::string domainFramework;
+  auto separatorIndex = domainName.find("::");
+  if (separatorIndex != std::string::npos) {
+    domainFramework = domainName.substr(0, separatorIndex);
+    domainName = domainName.substr(separatorIndex + 2);
+  }
+  auto colonIndex = domainName.find(':');
+  if (colonIndex != std::string::npos) {
+    domainName = domainName.substr(0, colonIndex);
+  }
+
+  for (const ASTNode &node : tree->getChildren()) {
+    if (!node || node->getNodeType() != AST::Declaration) {
+      continue;
+    }
+    auto decl = std::static_pointer_cast<DeclarationNode>(node);
+    if (decl->getEntityType() != "_domainDefinition" &&
+        decl->getEntityType() != "gameDefinition") {
+      continue;
+    }
+    if (decl->getName() != domainName) {
+      continue;
+    }
+    ASTNode frameworkNameValue = decl->getPropertyValue("framework");
+    if (frameworkNameValue &&
+        frameworkNameValue->getNodeType() == AST::String) {
+      std::string fwStr =
+          std::static_pointer_cast<ValueNode>(frameworkNameValue)
+              ->getStringValue();
+      if (domainFramework.empty() || domainFramework == fwStr) {
+        return fwStr;
+      }
+    } else if (frameworkNameValue &&
+               frameworkNameValue->getNodeType() == AST::Entity) {
+      std::string importFramework;
+      if (auto declImportFramework = decl->getCompilerProperty("framework");
+          declImportFramework &&
+          declImportFramework->getNodeType() == AST::String) {
+        importFramework =
+            std::static_pointer_cast<ValueNode>(declImportFramework)
+                ->getStringValue();
+      }
+      auto fwDeclaration =
+          findDeclarationForNode(frameworkNameValue, {}, tree, importFramework);
+      if (fwDeclaration &&
+          fwDeclaration->getEntityType() == "_frameworkDescription") {
+        ASTNode fwNameProp = fwDeclaration->getPropertyValue("frameworkName");
+        if (fwNameProp && fwNameProp->getNodeType() == AST::String) {
+          std::string resolvedFwName =
+              std::static_pointer_cast<ValueNode>(fwNameProp)->getStringValue();
+          if (!domainFramework.empty() && domainFramework != resolvedFwName &&
+              domainFramework != importFramework) {
+            continue;
+          }
+          return resolvedFwName;
+        }
+      }
+    }
+  }
+  return {};
+}
+
+std::vector<ASTNode>
+ASTQuery::getDomainIOEntityDeclarations(const ASTNode &tree) {
+  std::vector<ASTNode> decls;
+  if (!tree) {
+    return decls;
+  }
+  for (const auto &node : tree->getChildren()) {
+    if (!node || node->getNodeType() != AST::Declaration) {
+      continue;
+    }
+    auto decl = std::static_pointer_cast<DeclarationNode>(node);
+    if (decl->getEntityType() != "_domainDefinition" &&
+        decl->getEntityType() != "gameDefinition") {
+      continue;
+    }
+    for (const char *portListName : {"inputs", "outputs"}) {
+      auto ioNode = decl->getPropertyValue(portListName);
+      if (!ioNode) {
+        continue;
+      }
+      for (const auto &entry : ioNode->getChildren()) {
+        if (entry && (entry->getNodeType() == AST::Declaration ||
+                      entry->getNodeType() == AST::ArrayDeclaration)) {
+          auto ioDecl = std::static_pointer_cast<DeclarationNode>(entry);
+          const auto &et = ioDecl->getEntityType();
+          if (et == "signal" || et == "switch" || et == "string") {
+            decls.push_back(entry);
+          } else {
+            LOG_ERROR() << "Unexpected declaration for domain " << portListName
+                        << ": " << AST::toText(entry) << std::endl;
+          }
+        }
+      }
+    }
+  }
+  return decls;
+}
+
+std::shared_ptr<DeclarationNode>
+ASTQuery::getDeclaration(const ASTNode &node) {
+  if (!node || node->getNodeType() == AST::Int ||
+      node->getNodeType() == AST::Real || node->getNodeType() == AST::String) {
+    return nullptr;
+  }
+  auto declProp = node->getCompilerProperty("declaration");
+  if (declProp && (declProp->getNodeType() == AST::Declaration ||
+                   declProp->getNodeType() == AST::ArrayDeclaration)) {
+    return std::static_pointer_cast<DeclarationNode>(declProp);
+  }
+  return nullptr;
+}
+
+ASTNode ASTQuery::getInstance(const ASTNode &entity,
+                              const ScopeStack &scopeStack,
+                              const ASTNode &tree) {
+  if (!entity) {
+    return nullptr;
+  }
+  switch (entity->getNodeType()) {
+  case AST::List:
+  case AST::Function:
+  case AST::Int:
+  case AST::Real:
+  case AST::String:
+    return entity;
+  case AST::Declaration:
+  case AST::ArrayDeclaration: {
+    auto decl = std::static_pointer_cast<DeclarationNode>(entity);
+    const auto &et = decl->getEntityType();
+    if (et == "signal" || et == "switch" || et == "trigger" || et == "string" ||
+        et == "iterator" || et == "sequence" || et == "reaction" ||
+        et == "_domainDefinition" || isConstant(decl, scopeStack, tree)) {
+      return entity;
+    }
+    LOG_DEBUG() << "Unexpected declaration in getInstance(): "
+                << decl->getName() << std::endl;
+    return nullptr;
+  }
+  default: {
+    auto decl = getDeclaration(entity);
+    if (!decl) {
+      decl = findDeclarationForNode(entity, scopeStack, tree);
+    }
+    if (decl) {
+      auto typeDecl = findTypeDeclaration(decl, scopeStack, tree);
+      if (typeDecl && typeDecl->getEntityType() == "platformEntity") {
+        return entity;
+      }
+      return decl;
+    }
+    return entity;
+  }
+  }
+}
+
+std::vector<std::shared_ptr<MemberAccessNode>>
+ASTQuery::getUsedMemberAccesses(const std::shared_ptr<DeclarationNode> &funcDecl) {
+  std::vector<std::shared_ptr<MemberAccessNode>> used;
+  if (!funcDecl) {
+    return used;
+  }
+
+  auto addUniqueAccess = [&](const std::shared_ptr<MemberAccessNode> &access) {
+    bool known = std::any_of(used.begin(), used.end(), [&](const auto &u) {
+      return u->getEntity() == access->getEntity() &&
+             u->getPropertyName() == access->getPropertyName();
+    });
+    if (!known) {
+      used.push_back(access);
+    }
+  };
+
+  auto blocksNode = funcDecl->getPropertyValue("entities");
+  if (blocksNode) {
+    for (const auto &node : blocksNode->getChildren()) {
+      if (node && node->getNodeType() == AST::Declaration) {
+        auto decl = std::static_pointer_cast<DeclarationNode>(node);
+        for (const auto &access : getUsedMemberAccesses(decl)) {
+          addUniqueAccess(access);
+        }
+      }
+    }
+  }
+
+  auto streamBlocks = getContainedStreamEntities(funcDecl, {}, nullptr);
+  for (const auto &block : streamBlocks) {
+    for (const auto &stream : block.streams) {
+      for (const auto &node : getStreamNodes(stream)) {
+        for (const auto &access : getUsedMemberAccessesInNode(node)) {
+          addUniqueAccess(access);
+        }
+      }
+    }
+  }
+
+  if (blocksNode) {
+    for (const auto &node : blocksNode->getChildren()) {
+      if (!node) {
+        continue;
+      }
+      if (node->getNodeType() == AST::ArrayDeclaration) {
+        auto index =
+            std::static_pointer_cast<DeclarationNode>(node)->getArrayIndex();
+        if (index) {
+          for (const auto &access : getUsedMemberAccessesInNode(index)) {
+            addUniqueAccess(access);
+          }
+        }
+      }
+      if (node->getNodeType() == AST::Declaration) {
+        auto decl = std::static_pointer_cast<DeclarationNode>(node);
+        if (decl->getEntityType() == "iterator" ||
+            decl->getEntityType() == "sequence") {
+          for (const auto &prop : decl->getProperties()) {
+            if (prop && prop->getValue() && prop->getName() != "domain" &&
+                prop->getName() != "type") {
+              for (const auto &access :
+                   getUsedMemberAccessesInNode(prop->getValue())) {
+                addUniqueAccess(access);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  return used;
+}
+
+std::vector<std::shared_ptr<MemberAccessNode>>
+ASTQuery::getUsedMemberAccessesInNode(const ASTNode &node) {
+  std::vector<std::shared_ptr<MemberAccessNode>> used;
+  if (!node) {
+    return used;
+  }
+  if (node->getNodeType() == AST::MemberAccess) {
+    used.push_back(std::static_pointer_cast<MemberAccessNode>(node));
+  } else if (node->getNodeType() == AST::List ||
+             node->getNodeType() == AST::Expression) {
+    for (const auto &elem : node->getChildren()) {
+      auto newUsed = getUsedMemberAccessesInNode(elem);
+      used.insert(used.end(), newUsed.begin(), newUsed.end());
+    }
+  } else if (node->getNodeType() == AST::Array) {
+    auto index = std::static_pointer_cast<ArrayNode>(node)->index();
+    if (index) {
+      for (const auto &indexNode : index->getChildren()) {
+        auto newUsed = getUsedMemberAccessesInNode(indexNode);
+        used.insert(used.end(), newUsed.begin(), newUsed.end());
+      }
+    }
+  }
+  return used;
+}
+
+std::vector<ASTNode>
+ASTQuery::getUsedEntitiesInNode(const ASTNode &node) {
+  std::vector<ASTNode> used;
+  if (!node) {
+    return used;
+  }
+  if (node->getNodeType() == AST::Entity || node->getNodeType() == AST::Array) {
+    used.push_back(node);
+    if (node->getNodeType() == AST::Array) {
+      auto index = std::static_pointer_cast<ArrayNode>(node)->index();
+      if (index) {
+        for (const auto &indexNode : index->getChildren()) {
+          auto newUsed = getUsedEntitiesInNode(indexNode);
+          used.insert(used.end(), newUsed.begin(), newUsed.end());
+        }
+      }
+    }
+  } else if (node->getNodeType() == AST::List ||
+             node->getNodeType() == AST::Expression) {
+    for (const auto &elem : node->getChildren()) {
+      auto newUsed = getUsedEntitiesInNode(elem);
+      used.insert(used.end(), newUsed.begin(), newUsed.end());
+    }
+  }
+  return used;
+}
+
+std::vector<ASTNode> ASTQuery::getUsedEntitiesInStreams(
+    const std::shared_ptr<DeclarationNode> &funcDecl) {
+  std::vector<ASTNode> used;
+  if (!funcDecl) {
+    return used;
+  }
+  auto streamBlocks = getContainedStreamEntities(funcDecl, {}, nullptr);
+  for (const auto &block : streamBlocks) {
+    for (const auto &stream : block.streams) {
+      for (const auto &node : getStreamNodes(stream)) {
+        auto newUsed = getUsedEntitiesInNode(node);
+        used.insert(used.end(), newUsed.begin(), newUsed.end());
+      }
+    }
+  }
+  auto blocksNode = funcDecl->getPropertyValue("entities");
+  if (blocksNode && blocksNode->getNodeType() == AST::List) {
+    for (const auto &block : blocksNode->getChildren()) {
+      if (block && block->getNodeType() == AST::Declaration) {
+        auto decl = std::static_pointer_cast<DeclarationNode>(block);
+        if (decl->getEntityType() == "iterator" ||
+            decl->getEntityType() == "sequence") {
+          used.push_back(std::make_shared<EntityNode>(
+              decl->getName(), decl->getFilename().c_str(), decl->getLine()));
+          for (const auto &prop : decl->getProperties()) {
+            if (!prop || !prop->getValue()) {
+              continue;
+            }
+            const auto &propName = prop->getName();
+            if (propName == "domain" || propName == "type" ||
+                propName == "inherits" || propName == "meta" ||
+                propName == "ports" || propName == "rate" ||
+                propName == "inputName" || propName == "outputName") {
+              continue;
+            }
+            auto newUsed = getUsedEntitiesInNode(prop->getValue());
+            used.insert(used.end(), newUsed.begin(), newUsed.end());
+          }
+        }
+      }
+    }
+  }
+  return used;
+}
+
+bool ASTQuery::isStorageEntity(const std::shared_ptr<DeclarationNode> &decl) {
+  return decl && decl->getEntityType() == "buffer";
+}
+
+std::string ASTQuery::getStorageElementDataType(
+    const std::shared_ptr<DeclarationNode> &decl) {
+  if (!decl) {
+    return DataTypes::Real;
+  }
+  auto typeProp = decl->getPropertyValue("type");
+  if (typeProp && typeProp->getNodeType() == AST::Entity) {
+    return std::static_pointer_cast<EntityNode>(typeProp)->getName();
+  }
+  if (typeProp && typeProp->getNodeType() == AST::String) {
+    return std::static_pointer_cast<ValueNode>(typeProp)->getStringValue();
+  }
+  return DataTypes::Real;
+}
+
+bool ASTQuery::isOutputTypeFromOutputPort(
+    const std::shared_ptr<DeclarationNode> &funcDecl) {
+  auto outputPort = getModuleMainOutputPort(funcDecl);
+  if (!outputPort) {
+    return false;
+  }
+  auto outputEntityNode = outputPort->getPropertyValue("entity");
+  if (!outputEntityNode) {
+    return false;
+  }
+  auto entityDecl = findDeclarationForNode(
+      outputEntityNode, {}, funcDecl->getPropertyValue("entities"));
+  if (!entityDecl) {
+    return false;
+  }
+  auto typeNode = entityDecl->getPropertyValue("type");
+  return typeNode && typeNode->getNodeType() == AST::MemberAccess &&
+         std::static_pointer_cast<MemberAccessNode>(typeNode)->getEntity() ==
+             outputPort->getName();
+}
+
+ASTNode ASTQuery::getDataTypeForSignalDeclaration(
+    const std::shared_ptr<DeclarationNode> &decl) {
+  if (!decl || decl->getEntityType() != "signal") {
+    return nullptr;
+  }
+  auto typeNode = decl->getPropertyValue("type");
+  if (!typeNode) {
+    return nullptr;
+  }
+  if (typeNode->getNodeType() == AST::Entity ||
+      typeNode->getNodeType() == AST::MemberAccess) {
+    return typeNode;
+  }
+  if (typeNode->getNodeType() == AST::None) {
+    return nullptr;
+  }
+  LOG_ERROR() << "Unsupported signal type node. Treating as 'none'."
+              << std::endl;
+  return nullptr;
+}
+
+std::vector<ASTNode> ASTQuery::getPortsInSubtree(const ASTNode &root,
+                                                 const ScopeStack &scopeStack,
+                                                 const ASTNode &tree) {
+  std::vector<ASTNode> ports;
+  if (!root) {
+    return ports;
+  }
+  if (root->getNodeType() == AST::Declaration ||
+      root->getNodeType() == AST::ArrayDeclaration) {
+    auto decl = std::static_pointer_cast<DeclarationNode>(root);
+    if (auto portsNode = decl->getPropertyValue("ports")) {
+      for (const ASTNode &port : portsNode->getChildren()) {
+        ports.push_back(port);
+      }
+    }
+  } else if (root->getNodeType() == AST::List) {
+    for (const ASTNode &element : root->getChildren()) {
+      auto sub = getPortsInSubtree(element, scopeStack, tree);
+      ports.insert(ports.end(), sub.begin(), sub.end());
+    }
+  } else if (root->getNodeType() == AST::Entity ||
+             root->getNodeType() == AST::Array) {
+    if (auto declaration = findDeclarationForNode(root, scopeStack, tree)) {
+      ports = getPortsInSubtree(declaration, scopeStack, tree);
+    }
+  } else {
+    for (const ASTNode &child : root->getChildren()) {
+      auto sub = getPortsInSubtree(child, scopeStack, tree);
+      ports.insert(ports.end(), sub.begin(), sub.end());
+    }
+  }
+  return ports;
+}

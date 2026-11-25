@@ -89,6 +89,19 @@ public:
   // Reports each as an InvalidDataType error.
   static void validateDataTypes(ASTNode tree, std::vector<LangError> &errors);
 
+  // Pure-AST structural & semantic checks (moved from CodeValidator)
+  static std::vector<LangError> findReactionMainInputs(const ASTNode &tree);
+  static std::vector<LangError>
+  findInvalidConnectionProperties(const ASTNode &tree);
+  static std::vector<LangError> findConstantRewrites(const ASTNode &tree);
+  static void validateSymbolUniqueness(const ScopeStack &scope,
+                                       const ASTNode &tree,
+                                       std::vector<LangError> &errors);
+  static void validatePlatform(const ASTNode &tree,
+                               std::vector<LangError> &errors);
+  static void validateArrayIndices(const ASTNode &node,
+                                   std::vector<LangError> &errors);
+
   // Validate property types
   static bool isValidStringProperty(std::shared_ptr<DeclarationNode> decl,
                                     std::string propertyName,

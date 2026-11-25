@@ -28,6 +28,9 @@
 
 #include "stride/parser/strideparser.h"
 
+#include <functional>
+#include <map>
+#include <optional>
 #include <vector>
 
 namespace strd {
@@ -277,6 +280,82 @@ public:
   static bool isDomainDefinition(std::shared_ptr<DeclarationNode> typeDecl,
                                  const ScopeStack &scope, ASTNode tree);
   static bool isModuleNode(ASTNode node, const ScopeStack &scope, ASTNode tree);
+
+  // Generic name, text, property, and traversal helpers
+  static std::string getQualifiedName(const ASTNode &node);
+  static std::string valueText(const ASTNode &node);
+  static std::string stringProperty(const ASTNode &node,
+                                    const std::string &name,
+                                    const std::string &defaultValue = "");
+  static std::optional<int64_t> intProperty(const ASTNode &node,
+                                            const std::string &name);
+  static std::optional<bool> switchProperty(const ASTNode &node,
+                                            const std::string &name);
+  static std::vector<std::string> nameListProperty(const ASTNode &node,
+                                                   const std::string &name);
+  static std::shared_ptr<DeclarationNode>
+  asAnonymousRecord(const ASTNode &node);
+  static ASTNode recordValue(const ASTNode &record, const std::string &key);
+
+  static std::vector<ASTNode>
+  getStreamNodes(const std::shared_ptr<StreamNode> &stream);
+
+  static void forEachScopedNode(
+      const ASTNode &root,
+      const std::function<void(const ASTNode &, const ScopeStack &)> &fn,
+      ScopeStack scope = {});
+
+  static std::shared_ptr<DeclarationNode> findDeclarationInTreeOrImports(
+      const std::string &name, const ASTNode &tree,
+      const std::map<std::string, std::vector<ASTNode>> &importTrees,
+      const std::vector<std::string> &namespaces = {},
+      const std::string &framework = "");
+
+  static std::vector<ASTNode> getReferencedEntities(const ASTNode &node);
+
+  // Pure AST domain, instance, port, and storage queries
+  static std::shared_ptr<DeclarationNode>
+  findDomainDeclaration(const std::string &domainName,
+                        const std::string &framework, const ASTNode &tree);
+  static std::shared_ptr<DeclarationNode>
+  findDomainDeclaration(const std::string &domainId, const ASTNode &tree);
+
+  static std::string getDomainIdentifier(const ASTNode &domain,
+                                         const ScopeStack &scopeStack,
+                                         const ASTNode &tree);
+  static std::string getParentDomain(const std::string &domainId,
+                                     const ASTNode &tree);
+  static std::string getCommonAncestorDomain(const std::string &domainId1,
+                                             const std::string &domainId2,
+                                             const ASTNode &tree);
+  static double
+  getDomainDefaultRate(const std::shared_ptr<DeclarationNode> &domainDecl);
+  static std::string getFrameworkForDomain(std::string domainName,
+                                           const ASTNode &tree);
+  static std::vector<ASTNode> getDomainIOEntityDeclarations(const ASTNode &tree);
+
+  static std::shared_ptr<DeclarationNode> getDeclaration(const ASTNode &node);
+  static ASTNode getInstance(const ASTNode &entity,
+                             const ScopeStack &scopeStack, const ASTNode &tree);
+
+  static std::vector<std::shared_ptr<MemberAccessNode>>
+  getUsedMemberAccesses(const std::shared_ptr<DeclarationNode> &funcDecl);
+  static std::vector<std::shared_ptr<MemberAccessNode>>
+  getUsedMemberAccessesInNode(const ASTNode &node);
+  static std::vector<ASTNode>
+  getUsedEntitiesInStreams(const std::shared_ptr<DeclarationNode> &funcDecl);
+  static std::vector<ASTNode> getUsedEntitiesInNode(const ASTNode &node);
+
+  static bool isStorageEntity(const std::shared_ptr<DeclarationNode> &decl);
+  static std::string
+  getStorageElementDataType(const std::shared_ptr<DeclarationNode> &decl);
+  static bool
+  isOutputTypeFromOutputPort(const std::shared_ptr<DeclarationNode> &funcDecl);
+  static ASTNode
+  getDataTypeForSignalDeclaration(const std::shared_ptr<DeclarationNode> &decl);
+  static std::vector<ASTNode> getPortsInSubtree(const ASTNode &root,
+                                                const ScopeStack &scopeStack,
+                                                const ASTNode &tree);
 
 private:
   static bool namespaceMatch(std::vector<std::string> scopeList,

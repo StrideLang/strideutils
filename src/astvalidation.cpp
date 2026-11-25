@@ -9,6 +9,9 @@
 #include "stride/parser/rangenode.h"
 
 #include <algorithm>
+#include <functional>
+#include <map>
+#include <unordered_map>
 #include <cmath>
 #include <filesystem>
 #include <iostream>
@@ -2409,5 +2412,480 @@ bool ASTValidation::matchesAllowedType(
   }
   default:
     return false;
+  }
+}
+
+
+// Pure-AST structural & semantic checks -------------------------------------
+
+namespace {
+
+std::string validationLocationOf(const ASTNode &node) {
+  if (!node) {
+    return "<unknown>:0";
+  }
+  std::string file = node->getFilename();
+  auto slash = file.find_last_of("/\\");
+  if (slash != std::string::npos) {
+    file = file.substr(slash + 1);
+  }
+  return file + ":" + std::to_string(node->getLine());
+}
+
+void collectConstantWritesImpl(const ASTNode &node, const ASTNode &tree,
+                               std::set<std::string> &hidden,
+                               std::map<std::string, std::string> &written,
+                               std::vector<LangError> &errors) {
+  if (!node) {
+    return;
+  }
+
+  auto writeTarget = [&](const ASTNode &target) {
+    if (!target) {
+      return;
+    }
+    std::vector<ASTNode> targets;
+    if (target->getNodeType() == AST::List) {
+      targets = target->getChildren();
+    } else {
+      targets.push_back(target);
+    }
+    for (const auto &member : targets) {
+      if (!member) {
+        continue;
+      }
+      if (member->getNodeType() == AST::Function) {
+        collectConstantWritesImpl(member, tree, hidden, written, errors);
+        continue;
+      }
+      if (member->getNodeType() != AST::Entity &&
+          member->getNodeType() != AST::Array) {
+        continue;
+      }
+      const std::string name = ASTQuery::getNodeName(member);
+      if (!member->isRootQualified() && hidden.count(name) > 0) {
+        continue;
+      }
+      auto decl = ASTQuery::findDeclarationForNode(member, {}, tree);
+      if (!decl || decl->getEntityType() != "constant") {
+        continue;
+      }
+
+      // Per-index tracking for constant array element writes when the index
+      // is a constant integer literal; whole-array writes or dynamic indices
+      // track the constant name itself.
+      std::string writeKey = ASTQuery::getQualifiedName(member);
+      if (writeKey.empty()) {
+        writeKey = name;
+      }
+      if (member->getNodeType() == AST::Array) {
+        auto arr = std::static_pointer_cast<ArrayNode>(member);
+        if (arr->index() && arr->index()->getChildren().size() == 1) {
+          std::vector<LangError> idxErrs;
+          int64_t idxVal = ASTFunctions::evaluateConstInteger(
+              arr->index()->getChildren()[0], {}, tree, &idxErrs);
+          if (idxErrs.empty()) {
+            writeKey += "[" + std::to_string(idxVal) + "]";
+          }
+        }
+      }
+
+      const std::string place = validationLocationOf(member);
+      auto previous = written.find(writeKey);
+      if (previous == written.end()) {
+        // Also check if whole-array constant was already initialized
+        auto wholePrev = (writeKey != name) ? written.find(name) : written.end();
+        if (wholePrev != written.end()) {
+          previous = wholePrev;
+        } else {
+          auto value = decl->getPropertyValue("value");
+          if (value && value->getNodeType() != AST::None) {
+            previous = written
+                           .insert({writeKey,
+                                    "its value at " + validationLocationOf(decl)})
+                           .first;
+          } else {
+            written[writeKey] = "the stream at " + place;
+            continue;
+          }
+        }
+      }
+      if (previous->second != "the stream at " + place) {
+        LangError error;
+        error.type = LangError::ConstantWrittenTwice;
+        member->copyLocationTo(error);
+        error.errorTokens.push_back(name);
+        error.errorTokens.push_back(previous->second);
+        errors.push_back(error);
+      }
+    }
+  };
+
+  if (node->getNodeType() == AST::Declaration ||
+      node->getNodeType() == AST::ArrayDeclaration) {
+    auto decl = std::static_pointer_cast<DeclarationNode>(node);
+    std::set<std::string> inner = hidden;
+    if (auto entities = decl->getPropertyValue("entities")) {
+      for (const auto &ent : entities->getChildren()) {
+        if (ent && (ent->getNodeType() == AST::Declaration ||
+                    ent->getNodeType() == AST::ArrayDeclaration)) {
+          inner.insert(
+              std::static_pointer_cast<DeclarationNode>(ent)->getName());
+        }
+      }
+    }
+    for (const auto &property : decl->getProperties()) {
+      collectConstantWritesImpl(property->getValue(), tree, inner, written,
+                                errors);
+    }
+    return;
+  }
+
+  if (node->getNodeType() == AST::Stream) {
+    auto stream = std::static_pointer_cast<StreamNode>(node);
+    collectConstantWritesImpl(stream->getLeft(), tree, hidden, written, errors);
+    ASTNode right = stream->getRight();
+    while (right) {
+      ASTNode member = right;
+      if (right->getNodeType() == AST::Stream) {
+        auto rightStream = std::static_pointer_cast<StreamNode>(right);
+        member = rightStream->getLeft();
+        right = rightStream->getRight();
+      } else {
+        right = nullptr;
+      }
+      if (member && member->getNodeType() == AST::Function) {
+        collectConstantWritesImpl(member, tree, hidden, written, errors);
+      } else {
+        writeTarget(member);
+      }
+    }
+    return;
+  }
+
+  if (node->getNodeType() == AST::Function) {
+    for (const auto &property :
+         std::static_pointer_cast<FunctionNode>(node)->getProperties()) {
+      collectConstantWritesImpl(property->getValue(), tree, hidden, written,
+                                errors);
+    }
+    return;
+  }
+
+  for (const auto &child : node->getChildren()) {
+    collectConstantWritesImpl(child, tree, hidden, written, errors);
+  }
+}
+
+bool sameSymbolSignature(const ASTNode &a, const ASTNode &b) {
+  if (frameworkOf(a) != frameworkOf(b)) {
+    return false;
+  }
+  auto canonicalNamespace = [](const ASTNode &n) {
+    std::vector<std::string> ns;
+    if (auto nsProp = n->getCompilerProperty("namespaceTree")) {
+      for (const auto &seg : nsProp->getChildren()) {
+        if (seg && seg->getNodeType() == AST::String) {
+          ns.push_back(
+              std::static_pointer_cast<ValueNode>(seg)->getStringValue());
+        }
+      }
+    } else {
+      ns = n->getNamespaceList();
+    }
+    return ns;
+  };
+  if (canonicalNamespace(a) != canonicalNamespace(b)) {
+    return false;
+  }
+  auto aAt = a->getCompilerProperty("_at");
+  auto bAt = b->getCompilerProperty("_at");
+  if (!aAt && !bAt) {
+    return true;
+  }
+  if (!aAt || !bAt) {
+    return false;
+  }
+  if (aAt->getNodeType() == AST::Int && bAt->getNodeType() == AST::Int) {
+    return std::static_pointer_cast<ValueNode>(aAt)->getIntValue() ==
+           std::static_pointer_cast<ValueNode>(bAt)->getIntValue();
+  }
+  if (aAt->getNodeType() == AST::String && bAt->getNodeType() == AST::String) {
+    return std::static_pointer_cast<ValueNode>(aAt)->getStringValue() ==
+           std::static_pointer_cast<ValueNode>(bAt)->getStringValue();
+  }
+  return false;
+}
+
+void checkDeclarationsUnique(const std::vector<ASTNode> &nodes,
+                             std::vector<LangError> &errors) {
+  std::unordered_map<std::string, std::vector<ASTNode>> declsByName;
+  for (const auto &node : nodes) {
+    if (node && (node->getNodeType() == AST::Declaration ||
+                 node->getNodeType() == AST::ArrayDeclaration)) {
+      std::string name =
+          std::static_pointer_cast<DeclarationNode>(node)->getName();
+      if (!name.empty()) {
+        declsByName[name].push_back(node);
+      }
+    }
+  }
+  for (const auto &[name, candidates] : declsByName) {
+    if (candidates.size() <= 1) {
+      continue;
+    }
+    for (size_t i = 0; i < candidates.size(); ++i) {
+      for (size_t j = i + 1; j < candidates.size(); ++j) {
+        if (sameSymbolSignature(candidates[i], candidates[j])) {
+          LangError error;
+          error.type = LangError::DuplicateSymbol;
+          candidates[j]->copyLocationTo(error);
+          error.errorTokens = {name, candidates[i]->getFilename(),
+                               std::to_string(candidates[i]->getLine())};
+          errors.push_back(error);
+        }
+      }
+    }
+  }
+}
+
+} // namespace
+
+std::vector<LangError>
+ASTValidation::findReactionMainInputs(const ASTNode &tree) {
+  std::vector<LangError> errors;
+  if (!tree) {
+    return errors;
+  }
+  std::function<void(const ASTNode &)> visit = [&](const ASTNode &node) {
+    if (!node) {
+      return;
+    }
+    if (node->getNodeType() == AST::Declaration ||
+        node->getNodeType() == AST::ArrayDeclaration) {
+      auto decl = std::static_pointer_cast<DeclarationNode>(node);
+      if (decl->getEntityType() == "reaction" ||
+          decl->getEntityType() == "action") {
+        if (auto mainIn = ASTQuery::getModuleMainInputPort(decl)) {
+          LangError error;
+          error.type = LangError::ReactionMainInput;
+          decl->copyLocationTo(error);
+          error.errorTokens = {decl->getEntityType() == "reaction" ? "Reaction"
+                                                                   : "Action",
+                               decl->getName(), mainIn->getName()};
+          errors.push_back(error);
+        }
+      }
+      if (auto entities = decl->getPropertyValue("entities")) {
+        for (const auto &ent : entities->getChildren()) {
+          visit(ent);
+        }
+      }
+      return;
+    }
+    for (const auto &child : node->getChildren()) {
+      visit(child);
+    }
+  };
+  visit(tree);
+  return errors;
+}
+
+std::vector<LangError>
+ASTValidation::findInvalidConnectionProperties(const ASTNode &tree) {
+  std::vector<LangError> errors;
+  if (!tree) {
+    return errors;
+  }
+
+  std::map<std::string, std::shared_ptr<DeclarationNode>> blueprints;
+  for (const auto &node : tree->getChildren()) {
+    if (!node || node->getNodeType() != AST::Declaration) {
+      continue;
+    }
+    auto decl = std::static_pointer_cast<DeclarationNode>(node);
+    if (decl->getEntityType() == "connection") {
+      if (decl->getPropertyValue("sourceStreams") ||
+          decl->getPropertyValue("destinationStreams") ||
+          decl->getPropertyValue("sourceDomains") ||
+          decl->getPropertyValue("destinationDomains") ||
+          decl->getPropertyValue("sourceFramework") ||
+          decl->getPropertyValue("destinationFramework") ||
+          decl->getPropertyValue("sourceImports") ||
+          decl->getPropertyValue("destinationImports") ||
+          decl->getPropertyValue("sourceEntities") ||
+          decl->getPropertyValue("destinationEntities")) {
+        if (blueprints.find(decl->getName()) == blueprints.end()) {
+          blueprints[decl->getName()] = decl;
+        }
+      }
+    }
+  }
+
+  static const std::set<std::string> reservedProps = {
+      "sourceFramework",    "destinationFramework", "sourceDomains",
+      "destinationDomains", "sourceStreams",        "destinationStreams",
+      "sourceImports",      "destinationImports",   "sourceEntities",
+      "destinationEntities", "meta",                "label"};
+
+  auto checkProps = [&](const std::string &connName,
+                        const std::vector<std::shared_ptr<PropertyNode>> &props,
+                        const std::shared_ptr<DeclarationNode> &bp) {
+    for (const auto &prop : props) {
+      const std::string &pName = prop->getName();
+      if (reservedProps.count(pName)) {
+        continue;
+      }
+      if (bp && !bp->getPropertyValue(pName)) {
+        LangError err;
+        err.type = LangError::InvalidPort;
+        err.errorTokens = {connName, pName};
+        prop->copyLocationTo(err);
+        errors.push_back(err);
+        continue;
+      }
+      if (pName == "port" || pName == "fifo") {
+        ASTNode valNode = prop->getValue();
+        if (valNode) {
+          std::vector<LangError> evalErrs;
+          int64_t val =
+              ASTFunctions::evaluateConstInteger(valNode, {}, tree, &evalErrs);
+          if (evalErrs.empty() && val < 0) {
+            LangError err;
+            err.type = LangError::ArrayIndexOutOfBounds;
+            err.errorTokens = {pName, std::to_string(val)};
+            prop->copyLocationTo(err);
+            errors.push_back(err);
+          }
+        }
+      }
+    }
+  };
+
+  for (const auto &node : tree->getChildren()) {
+    if (!node || node->getNodeType() != AST::Declaration) {
+      continue;
+    }
+    auto decl = std::static_pointer_cast<DeclarationNode>(node);
+    if (decl->getEntityType() == "system") {
+      auto conns = decl->getPropertyValue("connections");
+      if (conns && conns->getNodeType() == AST::List) {
+        for (const auto &item : conns->getChildren()) {
+          if (!item) {
+            continue;
+          }
+          if (item->getNodeType() == AST::Declaration) {
+            auto itemDecl = std::static_pointer_cast<DeclarationNode>(item);
+            auto bpIt = blueprints.find(itemDecl->getName());
+            checkProps(itemDecl->getName(), itemDecl->getProperties(),
+                       bpIt != blueprints.end() ? bpIt->second : nullptr);
+          } else if (item->getNodeType() == AST::Function) {
+            auto itemFunc = std::static_pointer_cast<FunctionNode>(item);
+            auto bpIt = blueprints.find(itemFunc->getName());
+            checkProps(itemFunc->getName(), itemFunc->getProperties(),
+                       bpIt != blueprints.end() ? bpIt->second : nullptr);
+          }
+        }
+      }
+    } else if (decl->getEntityType() == "connection") {
+      auto bpIt = blueprints.find(decl->getName());
+      if (bpIt != blueprints.end() && bpIt->second != decl) {
+        checkProps(decl->getName(), decl->getProperties(), bpIt->second);
+      }
+    }
+  }
+
+  return errors;
+}
+
+std::vector<LangError>
+ASTValidation::findConstantRewrites(const ASTNode &tree) {
+  std::vector<LangError> errors;
+  if (!tree) {
+    return errors;
+  }
+  std::set<std::string> hidden;
+  std::map<std::string, std::string> written;
+  collectConstantWritesImpl(tree, tree, hidden, written, errors);
+  return errors;
+}
+
+void ASTValidation::validateSymbolUniqueness(const ScopeStack &scope,
+                                             const ASTNode &tree,
+                                             std::vector<LangError> &errors) {
+  (void)tree;
+  if (scope.empty()) {
+    return;
+  }
+  const auto &scopeNodes = scope.back().second;
+  checkDeclarationsUnique(scopeNodes, errors);
+
+  for (const auto &node : scopeNodes) {
+    if (!node || (node->getNodeType() != AST::Declaration &&
+                  node->getNodeType() != AST::ArrayDeclaration)) {
+      continue;
+    }
+    auto decl = std::static_pointer_cast<DeclarationNode>(node);
+    if (auto ports = decl->getPropertyValue("ports")) {
+      checkDeclarationsUnique(ports->getChildren(), errors);
+    }
+    if (auto entities = decl->getPropertyValue("entities")) {
+      ScopeStack childScope = scope;
+      childScope.push_back({node, entities->getChildren()});
+      validateSymbolUniqueness(childScope, tree, errors);
+    }
+  }
+}
+
+void ASTValidation::validatePlatform(const ASTNode &tree,
+                                     std::vector<LangError> &errors) {
+  if (!tree) {
+    return;
+  }
+  auto systems = ASTQuery::getSystemNodes(tree);
+  if (systems.empty()) {
+    return;
+  }
+  for (size_t i = 1; i < systems.size(); i++) {
+    const auto &dupNode = systems[i];
+    LangError error;
+    error.type = LangError::SystemRedefinition;
+    dupNode->copyLocationTo(error);
+    error.errorTokens.push_back(dupNode->platformName());
+    errors.push_back(error);
+  }
+}
+
+void ASTValidation::validateArrayIndices(const ASTNode &node,
+                                         std::vector<LangError> &errors) {
+  if (!node) {
+    return;
+  }
+  if (node->getNodeType() == AST::Array) {
+    auto arrayNode = std::static_pointer_cast<ArrayNode>(node);
+    auto indexList = arrayNode->index();
+    if (indexList) {
+      for (const auto &idx : indexList->getChildren()) {
+        if (!idx) {
+          continue;
+        }
+        auto t = idx->getNodeType();
+        if (t != AST::Int && t != AST::Entity && t != AST::Array &&
+            t != AST::MemberAccess && t != AST::Range &&
+            t != AST::GeneratorRange && t != AST::Expression) {
+          LangError error;
+          error.type = LangError::InvalidIndexType;
+          arrayNode->copyLocationTo(error);
+          error.errorTokens.push_back(arrayNode->getName());
+          errors.push_back(error);
+        } else {
+          validateArrayIndices(idx, errors);
+        }
+      }
+    }
+    return;
+  }
+  for (const ASTNode &child : node->getChildren()) {
+    validateArrayIndices(child, errors);
   }
 }

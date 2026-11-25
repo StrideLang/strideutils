@@ -10,6 +10,7 @@ set(STRIDEUTILS_SRC
   src/logger.cpp
   src/zpp_ast_serializer.cpp
   src/cachemanager.cpp
+  src/featureresolver.cpp
 )
 
 set(STRIDEUTILS_HEADERS
@@ -22,6 +23,7 @@ set(STRIDEUTILS_HEADERS
   include/stride/utils/iastserializer.h
   include/stride/utils/cacheenvelope.h
   include/stride/utils/cachemanager.h
+  include/stride/utils/featureresolver.h
 )
 
 add_library(StrideUtils ${STRIDEUTILS_SRC} ${STRIDEUTILS_HEADERS})
