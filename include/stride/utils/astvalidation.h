@@ -217,6 +217,35 @@ protected:
                                  ScopeStack scopeStack, ASTNode tree,
                                  std::vector<std::string> parentNamespace = {},
                                  std::string currentFramework = "");
+
+public:
+  // What a member access (Entity.property) stands for. When the entity's
+  // declaration sets the property, its value. Otherwise the types the
+  // entity's type allows for the property, such as a port's domain, which
+  // the compiler sets where the module is called.
+  // The entity is looked up in the scope, and then among the ports of the
+  // scopes' owners: a module declaration, or the instance of one.
+  struct MemberAccessTypes {
+    bool entityFound{false}; // the entity is declared
+    bool found{false};       // and so is its property
+    std::shared_ptr<DeclarationNode> entity; // the last entity followed
+    ASTNode property; // the typeProperty its type declares, if any
+    ASTNode value;
+    std::vector<std::string> types;
+  };
+  static MemberAccessTypes
+  resolveMemberAccess(ASTNode member, const ScopeStack &scopeStack,
+                      ASTNode tree,
+                      const std::vector<std::string> &parentNamespace = {},
+                      const std::string &currentFramework = "");
+  // Whether a type `resolveMemberAccess` found is one of `validTypes`, or
+  // inherits from one. `none` doesn't count: any property may be unset.
+  static bool
+  memberTypesMatch(const std::vector<std::string> &memberTypes,
+                   const std::vector<std::string> &validTypes,
+                   const ScopeStack &scopeStack, ASTNode tree,
+                   const std::vector<std::string> &parentNamespace = {},
+                   const std::string &currentFramework = "");
 };
 } // namespace strd
 

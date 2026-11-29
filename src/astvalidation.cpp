@@ -74,6 +74,13 @@ void reportAt(std::vector<LangError> &errors, LangError::ErrorType type,
   errors.push_back(std::move(error));
 }
 
+// Warnings don't fail validation
+bool hasNoErrors(const std::vector<LangError> &errors) {
+  return std::none_of(errors.begin(), errors.end(), [](const LangError &e) {
+    return e.severity == LangError::Error;
+  });
+}
+
 // A wrong type for a property, located at the line of `at`.
 void reportInvalidPortType(std::vector<LangError> &errors, const ASTNode &at,
                            std::vector<std::string> tokens) {
@@ -106,6 +113,50 @@ std::string writtenName(AST &node, const std::string &name) {
   return written + name;
 }
 
+// A port of a scope's owner: the module declaration, or the declaration of
+// the module instance. Innermost scope first.
+std::shared_ptr<DeclarationNode> findOwnerPort(const std::string &name,
+                                               const ScopeStack &scopeStack) {
+  for (auto scope = scopeStack.rbegin(); scope != scopeStack.rend(); scope++) {
+    ASTNode owner = scope->first;
+    if (owner && owner->getNodeType() == AST::Function) {
+      owner = owner->getCompilerProperty("declaration");
+    }
+    if (!owner || owner->getNodeType() != AST::Declaration) {
+      continue;
+    }
+    auto ports =
+        std::static_pointer_cast<DeclarationNode>(owner)->getPropertyValue(
+            "ports");
+    if (!ports) {
+      continue;
+    }
+    for (const ASTNode &port : ports->getChildren()) {
+      if (port && port->getNodeType() == AST::Declaration &&
+          std::static_pointer_cast<DeclarationNode>(port)->getName() == name) {
+        return std::static_pointer_cast<DeclarationNode>(port);
+      }
+    }
+  }
+  return nullptr;
+}
+
+// A name in a scope: a declaration the scope holds, the tree's, or, when
+// the name isn't qualified, a port of a scope's owner. Scopes list a
+// callable's entities, and its ports are found from the callable.
+std::shared_ptr<DeclarationNode>
+findScopedDeclaration(const std::string &name, bool qualified,
+                      const ScopeStack &scopeStack, ASTNode tree,
+                      const std::vector<std::string> &namespaces,
+                      const std::string &framework = "") {
+  auto decl = ASTQuery::findDeclarationByName(name, scopeStack, tree,
+                                              namespaces, framework);
+  if (!decl && !qualified) {
+    decl = findOwnerPort(name, scopeStack);
+  }
+  return decl;
+}
+
 // The declaration a name refers to, looked up from the parent namespace.
 std::shared_ptr<DeclarationNode>
 findReferencedDecl(const ASTNode &node, const ScopeStack &scopeStack,
@@ -114,9 +165,9 @@ findReferencedDecl(const ASTNode &node, const ScopeStack &scopeStack,
   std::vector<std::string> namespaces = node->getNamespaceList();
   namespaces.insert(namespaces.begin(), parentNamespace.begin(),
                     parentNamespace.end());
-  auto decl = ASTQuery::findDeclarationByName(ASTQuery::getNodeName(node),
-                                            scopeStack, tree, namespaces,
-                                            framework);
+  auto decl = findScopedDeclaration(
+      ASTQuery::getNodeName(node), !node->getNamespaceList().empty(),
+      scopeStack, tree, namespaces, framework);
   std::set<const void *> visited;
   while (decl && decl->getEntityType() == "alias" &&
          visited.insert(decl.get()).second) {
@@ -172,6 +223,23 @@ bool typeOrAncestorIn(const std::shared_ptr<DeclarationNode> &typeDecl,
     }
   }
   return false;
+}
+
+// Whether a member access reads a port's attribute (OutputPort.size), which
+// `_PortProperty` matches.
+bool isPortMember(const ASTNode &member, const ScopeStack &scopeStack,
+                  ASTNode tree, const std::vector<std::string> &parentNamespace,
+                  const std::string &framework) {
+  auto access = std::static_pointer_cast<MemberAccessNode>(member);
+  std::vector<std::string> namespaces = access->getNamespaceList();
+  namespaces.insert(namespaces.begin(), parentNamespace.begin(),
+                    parentNamespace.end());
+  auto decl = findScopedDeclaration(access->getEntity(),
+                                    !access->getNamespaceList().empty(),
+                                    scopeStack, tree, namespaces, framework);
+  return decl && typeOrAncestorIn(resolveTypeDecl(decl, scopeStack, tree,
+                                                  parentNamespace, framework),
+                                  {"_Port"}, scopeStack, tree);
 }
 
 // Entities that hold a value, which `_Entity` matches. Modules, types, ports
@@ -416,6 +484,11 @@ void checkCallPorts(FunctionNode &func,
                     std::vector<LangError> &errors) {
   std::vector<std::string> validPorts =
       ASTQuery::getModulePortNames(declaration, scopeStack, tree);
+  // A platform module takes format: as its first, String input
+  // (Format(format: "{} #{}")), as the code generator does
+  if (declaration && declaration->getEntityType() == "platformModule") {
+    validPorts.push_back("format");
+  }
   for (const auto &property : func.getProperties()) {
     if (!contains(validPorts, property->getName())) {
       LangError error;
@@ -441,8 +514,8 @@ void validateConstraintNode(const ASTNode &node, const ScopeStack &members,
     return;
   }
   auto checkMember = [&](AST &named, const std::string &name) {
-    if (!ASTQuery::findDeclarationByName(name, members, nullptr,
-                                         named.getNamespaceList())) {
+    if (!findScopedDeclaration(name, !named.getNamespaceList().empty(),
+                               members, nullptr, named.getNamespaceList())) {
       reportAt(errors, LangError::UndeclaredSymbol, node,
                {writtenName(named, name)});
     }
@@ -578,7 +651,7 @@ bool ASTValidation::validateData(ASTNode dataTree,
                   &processedNodes);
   }
 
-  return errors.empty();
+  return hasNoErrors(errors);
 }
 
 namespace {
@@ -606,7 +679,7 @@ bool ASTValidation::validatePipeline(ASTNode tree,
   }
   validateShadowing(tree, errors);
   validateDataTypesInTree(tree, contextTree, errors);
-  return errors.empty();
+  return hasNoErrors(errors);
 }
 
 bool ASTValidation::validate(ASTNode tree, std::vector<LangError> &errors,
@@ -1065,9 +1138,10 @@ void ASTValidation::validateTypes(ASTNode node, std::vector<LangError> &errors,
     std::vector<std::string> namespaces = memberAccess->getNamespaceList();
     namespaces.insert(namespaces.begin(), parentNamespace.begin(),
                       parentNamespace.end());
-    return ASTQuery::findDeclarationByName(memberAccess->getEntity(),
-                                           scopeStack, tree, namespaces,
-                                           currentFramework);
+    return findScopedDeclaration(memberAccess->getEntity(),
+                                 !memberAccess->getNamespaceList().empty(),
+                                 scopeStack, tree, namespaces,
+                                 currentFramework);
   };
   // Stream writes are only allowed to writeable properties
   auto checkMemberWrite = [&](const ASTNode &dest) {
@@ -1091,8 +1165,9 @@ void ASTValidation::validateTypes(ASTNode node, std::vector<LangError> &errors,
     std::vector<std::string> namespaces = named.getNamespaceList();
     namespaces.insert(namespaces.begin(), parentNamespace.begin(),
                       parentNamespace.end());
-    auto declaration = ASTQuery::findDeclarationByName(
-        name, scopeStack, tree, namespaces, currentFramework);
+    auto declaration = findScopedDeclaration(
+        name, !named.getNamespaceList().empty(), scopeStack, tree, namespaces,
+        currentFramework);
     if (!declaration) {
       declaration = ASTQuery::findTypeDeclarationByName(
           name, scopeStack, tree, namespaces, currentFramework);
@@ -1460,6 +1535,7 @@ struct ASTValidation::PortCheck {
       }
     } else {
       checkScalarConstraints(portTypesList, portName, portValue);
+      warnUncheckedMember(portName, portValue, validTypeNames);
       if (!typeAllowed(portValue, validTypeNames)) {
         reportInvalidPortType(errors, port,
                               {blockType, portName, displayType(portValue),
@@ -1514,6 +1590,33 @@ struct ASTValidation::PortCheck {
                                   decl->getNamespaceList(), currentFramework);
       }
     }
+  }
+
+  // A member whose property allows _Any is taken by any port, but nothing
+  // is known of its type, which a warning says
+  void warnUncheckedMember(const std::string &portName, const ASTNode &value,
+                           const std::vector<std::string> &validTypeNames) const {
+    if (!value || value->getNodeType() != AST::MemberAccess ||
+        contains(validTypeNames, "_Any") ||
+        contains(validTypeNames, "_MemberAccess")) {
+      return;
+    }
+    auto member =
+        resolveMemberAccess(value, scopeStack, tree, {}, currentFramework);
+    if (member.value || !member.found || !contains(member.types, "_Any") ||
+        memberTypesMatch(member.types, validTypeNames, scopeStack, tree, {},
+                         currentFramework)) {
+      return;
+    }
+    auto access = std::static_pointer_cast<MemberAccessNode>(value);
+    LangError warning;
+    value->copyLocationTo(warning);
+    warning.type = LangError::UncheckedMemberType;
+    warning.severity = LangError::Warning;
+    warning.errorTokens = {access->getEntity() + "." +
+                               access->getPropertyName(),
+                           blockType, portName};
+    errors.push_back(std::move(warning));
   }
 
   bool typeAllowed(const ASTNode &value,
@@ -1583,7 +1686,8 @@ void ASTValidation::validateTypesForDeclaration(
     }
   }
 
-  const std::vector<ASTNode> members = ASTQuery::getCallableMembers(decl);
+  // Its ports are found from the declaration
+  const std::vector<ASTNode> members = ASTQuery::getModuleEntities(decl);
   scopeStack.push_back({decl, members});
 
   // For ArrayDeclarations in particular, we need to ignore the array when
@@ -1871,6 +1975,9 @@ struct ASTValidation::ListCheck {
     auto validTypes =
         getValidTypeNames(allowedNode->getChildren(), scopeStack, tree,
                           parentNamespace, currentFramework);
+    if (contains(validTypes, "_Any")) {
+      return;
+    }
     if (portValue->getNodeType() == AST::List) {
       for (const auto &node : portValue->getChildren()) {
         if (!matches(node, validTypes)) {
@@ -2146,8 +2253,9 @@ bool ASTValidation::isCollectionNode(
     std::vector<std::string> namespaces = entityNode->getNamespaceList();
     namespaces.insert(namespaces.begin(), parentNamespace.begin(),
                       parentNamespace.end());
-    auto decl = ASTQuery::findDeclarationByName(
-        entityNode->getName(), scopeStack, tree, namespaces, currentFramework);
+    auto decl = findScopedDeclaration(
+        entityNode->getName(), !entityNode->getNamespaceList().empty(),
+        scopeStack, tree, namespaces, currentFramework);
     if (decl && (decl->getNodeType() == AST::ArrayDeclaration ||
                  ASTQuery::isGenerator(decl))) {
       return true; // Full array bundle reference, e.g. Sig -> collection
@@ -2254,9 +2362,9 @@ int ASTValidation::getCollectionSize(ASTNode node, const ScopeStack &scopeStack,
   }
   if (node->getNodeType() == AST::Entity) {
     auto entityNode = std::static_pointer_cast<EntityNode>(node);
-    auto decl = ASTQuery::findDeclarationByName(
-        entityNode->getName(), scopeStack, tree, entityNode->getNamespaceList(),
-        currentFramework);
+    auto decl = findScopedDeclaration(
+        entityNode->getName(), !entityNode->getNamespaceList().empty(),
+        scopeStack, tree, entityNode->getNamespaceList(), currentFramework);
     if (decl && (decl->getNodeType() == AST::ArrayDeclaration ||
                  ASTQuery::isGenerator(decl))) {
       std::vector<LangError> errors;
@@ -2360,13 +2468,31 @@ bool ASTValidation::matchesAllowedType(
     return contains(validTypes, "_List") ||
            contains(validTypes, "_GeneratorRange");
   case AST::MemberAccess: {
-    // TODO: Fully resolve the data type of member access expressions (e.g.
-    // OutputPort.rate) by looking up the base object declaration and resolving
-    // the accessed member property type. For now, treat member access as a
-    // wildcard matching int and real literals (and port properties).
+    if (contains(validTypes, "_MemberAccess")) {
+      return true;
+    }
+    auto member = resolveMemberAccess(element, scopeStack, tree,
+                                      parentNamespace, currentFramework);
+    if (member.value) {
+      return matches(member.value);
+    }
+    if (member.found) {
+      return memberTypesMatch(member.types, validTypes, scopeStack, tree,
+                              parentNamespace, currentFramework) ||
+             contains(member.types, "_Any") ||
+             (contains(validTypes, "_PortProperty") &&
+              isPortMember(element, scopeStack, tree, parentNamespace,
+                           currentFramework));
+    }
+    if (member.entityFound) {
+      return false; // the entity has no such property
+    }
+    // The entity isn't declared here (an undeclared name is reported where
+    // it's checked as a name), so the type of the member is unknown: it
+    // matches the kinds of values members hold
     static const char *memberAccessMatches[] = {
-        "_IntLiteral",   "_RealLiteral", "_PortProperty", "_DomainDefinition",
-        "_StringLiteral", "_Any",        "_MemberAccess"};
+        "_IntLiteral",    "_RealLiteral", "_PortProperty", "_DomainDefinition",
+        "_StringLiteral", "_Any"};
     for (const char *name : memberAccessMatches) {
       if (contains(validTypes, name)) {
         return true;
@@ -2415,6 +2541,108 @@ bool ASTValidation::matchesAllowedType(
   }
 }
 
+namespace {
+
+// The typeProperty a type declares, or inherits, for a property name
+ASTNode findTypeProperty(const std::shared_ptr<DeclarationNode> &typeDecl,
+                         const std::string &propertyName,
+                         const ScopeStack &scopeStack, const ASTNode &tree) {
+  for (const ASTNode &node :
+       ASTQuery::getPortsForTypeEntity(typeDecl, scopeStack, tree)) {
+    if (!node || node->getNodeType() != AST::Declaration) {
+      continue;
+    }
+    auto name =
+        std::static_pointer_cast<DeclarationNode>(node)->getPropertyValue(
+            "name");
+    if (name && name->getNodeType() == AST::String &&
+        std::static_pointer_cast<ValueNode>(name)->getStringValue() ==
+            propertyName) {
+      return node;
+    }
+  }
+  return nullptr;
+}
+
+} // namespace
+
+ASTValidation::MemberAccessTypes ASTValidation::resolveMemberAccess(
+    ASTNode member, const ScopeStack &scopeStack, ASTNode tree,
+    const std::vector<std::string> &parentNamespace,
+    const std::string &currentFramework) {
+  MemberAccessTypes result;
+  // A property set to another member access is followed, a few times at most
+  for (int depth = 0; depth < 8 && member &&
+                      member->getNodeType() == AST::MemberAccess;
+       depth++) {
+    auto access = std::static_pointer_cast<MemberAccessNode>(member);
+    std::vector<std::string> namespaces = access->getNamespaceList();
+    namespaces.insert(namespaces.begin(), parentNamespace.begin(),
+                      parentNamespace.end());
+    auto decl = findScopedDeclaration(
+        access->getEntity(), !access->getNamespaceList().empty(), scopeStack,
+        tree, namespaces, currentFramework);
+    if (!decl) {
+      return MemberAccessTypes();
+    }
+    const std::string &propertyName = access->getPropertyName();
+    // A value the declaration gives, not a default the compiler filled in
+    ASTNode value;
+    for (const auto &property : decl->getProperties()) {
+      if (property->getName() == propertyName &&
+          !property->getCompilerProperty("defaultFilled") &&
+          property->getValue() &&
+          property->getValue()->getNodeType() != AST::None) {
+        value = property->getValue();
+      }
+    }
+    if (value && value->getNodeType() == AST::MemberAccess) {
+      member = value;
+      continue;
+    }
+    auto typeDecl = resolveTypeDecl(decl, scopeStack, tree, parentNamespace,
+                                    currentFramework);
+    auto allowed = typeDecl ? ASTQuery::getValidTypesForPort(
+                                  typeDecl, propertyName, scopeStack, tree)
+                            : std::vector<ASTNode>();
+    result.entityFound = true;
+    result.entity = decl;
+    if (typeDecl) {
+      result.property =
+          findTypeProperty(typeDecl, propertyName, scopeStack, tree);
+    }
+    if (allowed.empty() && !value) {
+      return result;
+    }
+    result.found = true;
+    result.value = value;
+    result.types = getValidTypeNames(allowed, scopeStack, tree,
+                                     parentNamespace, currentFramework);
+    return result;
+  }
+  return MemberAccessTypes();
+}
+
+bool ASTValidation::memberTypesMatch(
+    const std::vector<std::string> &memberTypes,
+    const std::vector<std::string> &validTypes, const ScopeStack &scopeStack,
+    ASTNode tree, const std::vector<std::string> &parentNamespace,
+    const std::string &currentFramework) {
+  for (const auto &memberType : memberTypes) {
+    if (memberType == "_NoneLiteral" || memberType == "none") {
+      continue;
+    }
+    if (contains(validTypes, memberType)) {
+      return true;
+    }
+    auto typeDecl = ASTQuery::findTypeDeclarationByName(
+        memberType, scopeStack, tree, parentNamespace, currentFramework);
+    if (typeOrAncestorIn(typeDecl, validTypes, scopeStack, tree)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 // Pure-AST structural & semantic checks -------------------------------------
 

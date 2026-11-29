@@ -1573,7 +1573,8 @@ ASTFunctions::resolveConstant(ASTNode value, ScopeStack scope, ASTNode tree,
       if (sizeErrors.empty()) {
         auto sizeValue = std::make_shared<ValueNode>(
             size, value->getFilename().c_str(), value->getLine());
-        sizeValue->setCompilerProperty("resolvedFrom", entityDecl);
+        // From the member: the size is no array
+        sizeValue->setCompilerProperty("resolvedFrom", value);
         return sizeValue;
       }
     }
@@ -1589,18 +1590,26 @@ ASTFunctions::resolveConstant(ASTNode value, ScopeStack scope, ASTNode tree,
           propertyValue = propDecl->getPropertyValue("default");
         }
       }
+      // The value comes from the member, not the entity: AudioDom.rate is a
+      // number, not a domain. A value that came from a named constant keeps
+      // the constant as its origin.
+      auto keepOrigin = [&](const ASTNode &resolved) {
+        if (!resolved->getCompilerProperty("resolvedFrom")) {
+          resolved->setCompilerProperty("resolvedFrom", value);
+        }
+      };
       if (propertyValue) {
         if (propertyValue->getNodeType() == AST::Int ||
             propertyValue->getNodeType() == AST::Real ||
             propertyValue->getNodeType() == AST::String) {
           propertyValue = propertyValue->deepCopy();
-          propertyValue->setCompilerProperty("resolvedFrom", entityDecl);
+          keepOrigin(propertyValue);
           return std::static_pointer_cast<ValueNode>(propertyValue);
         }
         auto resolvedProp =
             ASTFunctions::resolveConstant(propertyValue, scope, tree, framework);
         if (resolvedProp) {
-          resolvedProp->setCompilerProperty("resolvedFrom", entityDecl);
+          keepOrigin(resolvedProp);
           return resolvedProp;
         }
       }
