@@ -1175,6 +1175,11 @@ void ASTValidation::validateTypes(ASTNode node, std::vector<LangError> &errors,
     return declaration;
   };
   auto reportUndeclared = [&](const std::string &name) {
+    // A type the compiler could not name yet (an expression on a signal
+    // without type:) is not a symbol the program wrote
+    if (name.empty()) {
+      return;
+    }
     reportAt(errors, LangError::UndeclaredSymbol, node, {name});
   };
 
@@ -2418,6 +2423,12 @@ bool ASTValidation::matchesAllowedType(
   // A value folded from a named constant also matches as that constant
   if (auto resolvedFrom = element->getCompilerProperty("resolvedFrom")) {
     if (matches(resolvedFrom)) {
+      return true;
+    }
+    // A resourceConfiguration the system turned into that constant (a
+    // resource's configuration list) also matches as the configuration
+    if (auto original = resolvedFrom->getCompilerProperty("resourceConfiguration");
+        original && matches(original)) {
       return true;
     }
   }
