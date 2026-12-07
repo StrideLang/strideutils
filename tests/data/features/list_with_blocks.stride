@@ -1,0 +1,29 @@
+feature A
+feature B
+
+module ListBlocks {
+    entities: [
+        @with(A) {
+            signal LeadA { default: 0 }
+            @with(B) signal LeadAB { default: 0 }
+        }
+        signal Always { default: 0 }
+        @with(!A) {
+            signal NoA1 { default: 0 }
+            signal NoA2 { default: 0 }
+        }
+    ]
+    streams: [
+        @with(A) {
+            LeadA >> Always;
+            @with(B) {
+                LeadAB >> Always;
+            }
+        }
+        Always >> Always;
+        @with(!A) {
+            NoA1 >> Always;
+            NoA2 >> Always;
+        }
+    ]
+}

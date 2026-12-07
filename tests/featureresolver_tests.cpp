@@ -775,3 +775,54 @@ TEST(FeatureResolverTest, IsConditionMetPredicate) {
   EXPECT_FALSE(FeatureResolver::isConditionMet(rp2040Node, config));
 }
 
+TEST(FeatureResolverTest, ListWithBlockGroups) {
+  auto countList = [](const ASTNode &tree, const char *prop) -> size_t {
+    for (const auto &child : tree->getChildren()) {
+      if (child && child->getNodeType() == AST::Declaration) {
+        auto decl = std::static_pointer_cast<DeclarationNode>(child);
+        if (decl->getName() == "ListBlocks") {
+          auto list = decl->getPropertyValue(prop);
+          return list ? list->getChildren().size() : 0u;
+        }
+      }
+    }
+    return 0u;
+  };
+
+  // Case 1: Neither A nor B enabled -> Always + NoA1 + NoA2 (3 entities, 3 streams)
+  {
+    ASTNode tree = AST::parseFile(TESTS_SOURCE_DIR "features/list_with_blocks.stride");
+    ASSERT_NE(tree, nullptr);
+    FeatureConfig config;
+    FeatureResolver resolver(tree, config);
+    ASSERT_TRUE(resolver.process());
+    EXPECT_EQ(countList(tree, "entities"), 3u);
+    EXPECT_EQ(countList(tree, "streams"), 3u);
+  }
+
+  // Case 2: Only A enabled -> LeadA + Always (2 entities, 2 streams)
+  {
+    ASTNode tree = AST::parseFile(TESTS_SOURCE_DIR "features/list_with_blocks.stride");
+    ASSERT_NE(tree, nullptr);
+    FeatureConfig config;
+    config.enabledFeatures.insert("A");
+    FeatureResolver resolver(tree, config);
+    ASSERT_TRUE(resolver.process());
+    EXPECT_EQ(countList(tree, "entities"), 2u);
+    EXPECT_EQ(countList(tree, "streams"), 2u);
+  }
+
+  // Case 3: Both A and B enabled -> LeadA + LeadAB + Always (3 entities, 3 streams)
+  {
+    ASTNode tree = AST::parseFile(TESTS_SOURCE_DIR "features/list_with_blocks.stride");
+    ASSERT_NE(tree, nullptr);
+    FeatureConfig config;
+    config.enabledFeatures.insert("A");
+    config.enabledFeatures.insert("B");
+    FeatureResolver resolver(tree, config);
+    ASSERT_TRUE(resolver.process());
+    EXPECT_EQ(countList(tree, "entities"), 3u);
+    EXPECT_EQ(countList(tree, "streams"), 3u);
+  }
+}
+
