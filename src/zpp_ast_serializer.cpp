@@ -69,21 +69,43 @@ public:
 
 private:
   std::unordered_map<const AST *, uint32_t> m_ptrToId;
+  // Nodes that have an id but no record yet. The walk keeps its own stack
+  // because compiler properties chain nodes hundreds deep, and recursing
+  // overflowed the 1 MB stack of a Debug build (Reader.Connect4).
+  std::vector<std::pair<ASTNode, uint32_t>> m_pending;
 
-  uint32_t visit(const ASTNode &node,
+  uint32_t visit(const ASTNode &root,
                  std::vector<SerializedNodeRecord> &outNodes) {
+    const uint32_t rootId = intern(root, outNodes);
+    while (!m_pending.empty()) {
+      auto [node, id] = std::move(m_pending.back());
+      m_pending.pop_back();
+      fillRecord(node, id, outNodes);
+    }
+    return rootId;
+  }
+
+  // Gives a node its id (the slot it fills in outNodes, plus one) the first
+  // time it is seen and queues it to be recorded. Ids only need to be
+  // consistent: reconstructGraph creates every node before wiring any.
+  uint32_t intern(const ASTNode &node,
+                  std::vector<SerializedNodeRecord> &outNodes) {
     if (!node) {
       return 0;
     }
-    auto it = m_ptrToId.find(node.get());
-    if (it != m_ptrToId.end()) {
-      return it->second;
+    auto [it, inserted] = m_ptrToId.try_emplace(
+        node.get(), static_cast<uint32_t>(outNodes.size() + 1));
+    if (inserted) {
+      outNodes.emplace_back();
+      m_pending.emplace_back(node, it->second);
     }
+    return it->second;
+  }
 
-    uint32_t id = static_cast<uint32_t>(outNodes.size() + 1);
-    m_ptrToId[node.get()] = id;
-    outNodes.emplace_back();
-
+  // Builds a node's record. Children are interned, not recorded, so this
+  // never recurses; outNodes may grow, so the record is moved in at the end.
+  void fillRecord(const ASTNode &node, uint32_t id,
+                  std::vector<SerializedNodeRecord> &outNodes) {
     SerializedNodeRecord rec;
     const AST::Token tok = node->getNodeType();
     rec.token = static_cast<uint8_t>(tok);
@@ -97,19 +119,19 @@ private:
     const auto &children = node->getChildren();
     rec.childrenIds.reserve(children.size());
     for (const auto &child : children) {
-      rec.childrenIds.push_back(visit(child, outNodes));
+      rec.childrenIds.push_back(intern(child, outNodes));
     }
 
     auto compProps = node->getCompilerPropertiesList();
     if (compProps && !compProps->getChildren().empty()) {
-      rec.compilerPropertiesId = visit(compProps, outNodes);
+      rec.compilerPropertiesId = intern(compProps, outNodes);
     }
 
     switch (tok) {
     case AST::None: {
       if (auto valNode = dynamic_cast<ValueNode *>(node.get())) {
         rec.subType = 1;
-        rec.domainId = visit(valNode->getDomain(), outNodes);
+        rec.domainId = intern(valNode->getDomain(), outNodes);
       } else {
         rec.subType = 0;
       }
@@ -170,26 +192,26 @@ private:
       auto *val = static_cast<ValueNode *>(node.get());
       rec.intVal = val->getIntValue();
       rec.name = val->getLiteralSuffix();
-      rec.domainId = visit(val->getDomain(), outNodes);
+      rec.domainId = intern(val->getDomain(), outNodes);
       break;
     }
     case AST::Real: {
       auto *val = static_cast<ValueNode *>(node.get());
       rec.realVal = val->getRealValue();
       rec.name = val->getLiteralSuffix();
-      rec.domainId = visit(val->getDomain(), outNodes);
+      rec.domainId = intern(val->getDomain(), outNodes);
       break;
     }
     case AST::String: {
       auto *val = static_cast<ValueNode *>(node.get());
       rec.name = val->getStringValue();
-      rec.domainId = visit(val->getDomain(), outNodes);
+      rec.domainId = intern(val->getDomain(), outNodes);
       break;
     }
     case AST::Switch: {
       auto *val = static_cast<ValueNode *>(node.get());
       rec.subType = val->getSwitchValue() ? 1 : 0;
-      rec.domainId = visit(val->getDomain(), outNodes);
+      rec.domainId = intern(val->getDomain(), outNodes);
       break;
     }
     case AST::Entity: {
@@ -222,7 +244,6 @@ private:
     }
 
     outNodes[id - 1] = std::move(rec);
-    return id;
   }
 };
 

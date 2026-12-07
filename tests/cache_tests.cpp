@@ -112,6 +112,48 @@ TEST(ASTSerializerTests, RoundTripLiteralSuffixes) {
   EXPECT_EQ(value(2)->getLiteralSuffix(), "");
 }
 
+TEST(ASTSerializerTests, RoundTripDeepTreeWithoutRecursing) {
+  // Compiler properties chain nodes hundreds deep in real games; serializing
+  // them recursively overflowed the stack (Reader.Connect4 in boardgame).
+  auto serializer = ASTSerializerFactory::createDefault();
+  ASSERT_NE(serializer, nullptr);
+
+  constexpr int kDepth = 20000;
+  std::vector<ASTNode> chain;
+  chain.reserve(kDepth);
+  chain.push_back(std::make_shared<ListNode>("test.stride", 0));
+  for (int i = 1; i < kDepth; ++i) {
+    auto next = std::make_shared<ValueNode>(int64_t(i), "test.stride", i);
+    chain.back()->addChild(next);
+    chain.push_back(next);
+  }
+
+  std::vector<std::byte> bytes;
+  ASSERT_TRUE(serializer->serializeToBytes(chain.front(), bytes));
+  ASTNode loaded;
+  ASSERT_TRUE(serializer->deserializeFromBytes(bytes, loaded));
+
+  std::vector<ASTNode> loadedChain;
+  loadedChain.reserve(kDepth);
+  for (ASTNode node = loaded; node;) {
+    loadedChain.push_back(node);
+    const auto &children = node->getChildren();
+    node = children.empty() ? nullptr : children.front();
+  }
+  ASSERT_EQ(loadedChain.size(), static_cast<size_t>(kDepth));
+  EXPECT_EQ(loadedChain.front()->getNodeType(), AST::List);
+  EXPECT_EQ(std::static_pointer_cast<ValueNode>(loadedChain.back())
+                ->getIntValue(),
+            kDepth - 1);
+
+  // Destroying a chain this deep recurses too, so unlink it first
+  for (auto *nodes : {&chain, &loadedChain}) {
+    for (auto &node : *nodes) {
+      node->setChildren({});
+    }
+  }
+}
+
 TEST(ASTSerializerTests, RoundTripAllNodeTypesAndCyclicCompilerProperties) {
   auto serializer = ASTSerializerFactory::createDefault();
   ASSERT_NE(serializer, nullptr);
