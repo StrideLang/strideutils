@@ -83,6 +83,30 @@ TEST(ASTSerializerTests, EnvelopeHeaderIs64Bytes) {
   EXPECT_FALSE(header.hasValidMagic());
 }
 
+// A cached tree keeps where each node starts and ends, which the stream
+// order tools and editors point at
+TEST(ASTSerializerTests, RoundTripNodeEnds) {
+  auto serializer = ASTSerializerFactory::createDefault();
+  ASSERT_NE(serializer, nullptr);
+
+  auto root = std::make_shared<AST>(AST::None, "test.stride", 1);
+  auto value = std::make_shared<ValueNode>(int64_t(5), "test.stride", 4);
+  value->setColumn(3);
+  value->setEnd(6, 12);
+  root->addChild(value);
+
+  std::vector<std::byte> bytes;
+  ASSERT_TRUE(serializer->serializeToBytes(root, bytes));
+  ASTNode loaded;
+  ASSERT_TRUE(serializer->deserializeFromBytes(bytes, loaded));
+  ASSERT_EQ(loaded->getChildren().size(), 1u);
+  const auto &child = loaded->getChildren().at(0);
+  EXPECT_EQ(child->getLine(), 4);
+  EXPECT_EQ(child->getColumn(), 3);
+  EXPECT_EQ(child->getEndLine(), 6);
+  EXPECT_EQ(child->getEndColumn(), 12);
+}
+
 TEST(ASTSerializerTests, RoundTripLiteralSuffixes) {
   auto serializer = ASTSerializerFactory::createDefault();
   ASSERT_NE(serializer, nullptr);

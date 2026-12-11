@@ -37,6 +37,8 @@ struct SerializedNodeRecord {
   uint8_t subType{0};
   int32_t line{-1};
   int32_t column{-1};
+  int32_t endLine{-1}; // Where the node ends, for tools that edit or point
+  int32_t endColumn{-1};
   int64_t intVal{0};
   double realVal{0.0};
   std::string filename;
@@ -111,6 +113,8 @@ private:
     rec.token = static_cast<uint8_t>(tok);
     rec.line = node->getLine();
     rec.column = node->getColumn();
+    rec.endLine = node->getEndLine();
+    rec.endColumn = node->getEndColumn();
     rec.filename = node->getFilename();
     rec.relativeFilename = node->getRelativeFilename();
     rec.absoluteFilename = node->getAbsoluteFilename();
@@ -404,6 +408,7 @@ bool reconstructGraph(const SerializedASTGraph &graph,
 
     if (created) {
       created->setColumn(rec.column);
+      created->setEnd(rec.endLine, rec.endColumn);
       created->setFilenames(rec.relativeFilename, rec.absoluteFilename);
     }
 

@@ -10,7 +10,8 @@
 
 namespace strd {
 
-constexpr uint32_t kSerializerVersion = 3;
+// 4: nodes keep where they end (endLine, endColumn)
+constexpr uint32_t kSerializerVersion = 4;
 
 #pragma pack(push, 1)
 struct CacheEnvelopeHeader {
