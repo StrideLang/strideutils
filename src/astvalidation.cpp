@@ -1209,6 +1209,16 @@ void ASTValidation::validateTypes(ASTNode node, std::vector<LangError> &errors,
   } else if (node->getNodeType() == AST::MemberAccess) {
     auto memberAccess = std::static_pointer_cast<MemberAccessNode>(node);
     auto entityDecl = memberEntity(memberAccess);
+    if (entityDecl && memberAccess->getPropertyName() != "size") {
+      auto member = resolveMemberAccess(node, scopeStack, tree, parentNamespace,
+                                        currentFramework);
+      if (member.entityFound && !member.found &&
+          !isPortMember(node, scopeStack, tree, parentNamespace,
+                        currentFramework)) {
+        reportAt(errors, LangError::InvalidPort, node,
+                 {entityDecl->getEntityType(), memberAccess->getPropertyName()});
+      }
+    }
     if (entityDecl &&
         !ASTQuery::isPublicProperty(entityDecl, memberAccess->getPropertyName(),
                                     scopeStack, tree)) {
