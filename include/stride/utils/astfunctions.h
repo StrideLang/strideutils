@@ -32,6 +32,7 @@
 #include "stride/parser/streamnode.h"
 #include "stride/parser/valuenode.h"
 
+#include <filesystem>
 #include <map>
 #include <set>
 #include <vector>
@@ -54,6 +55,12 @@ public:
                                 ASTNode tree);
 
   static std::vector<ASTNode> loadAllInDirectory(std::string path);
+
+  // A directory's entries by name, ignoring case (NTFS's order). File systems
+  // list them in an order of their own, and declarations loaded in it would
+  // give a different program on another machine.
+  static std::vector<std::filesystem::directory_entry>
+  sortedDirectoryEntries(const std::filesystem::path &path);
 
   // Record on each top-level declaration of a loaded file where it came from
   // (`_sourcePath`, the import path of the file, e.g. "Control::Foc"), its

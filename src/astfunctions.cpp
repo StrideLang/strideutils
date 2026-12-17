@@ -562,6 +562,29 @@ void ASTFunctions::insertRequiredObjects(
   }
 }
 
+std::vector<std::filesystem::directory_entry>
+ASTFunctions::sortedDirectoryEntries(const std::filesystem::path &path) {
+  std::vector<std::pair<std::string, std::filesystem::directory_entry>> named;
+  std::error_code ec;
+  for (std::filesystem::directory_iterator it(path, ec), end; !ec && it != end;
+       it.increment(ec)) {
+    std::string name = it->path().filename().generic_string();
+    for (char &c : name) {
+      c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    }
+    named.emplace_back(name, *it);
+  }
+  std::sort(named.begin(), named.end(), [](const auto &a, const auto &b) {
+    return a.first != b.first ? a.first < b.first
+                              : a.second.path() < b.second.path();
+  });
+  std::vector<std::filesystem::directory_entry> entries;
+  for (auto &entry : named) {
+    entries.push_back(std::move(entry.second));
+  }
+  return entries;
+}
+
 std::vector<ASTNode> ASTFunctions::loadAllInDirectory(std::string path) {
   std::vector<ASTNode> nodes;
 
@@ -572,7 +595,7 @@ std::vector<ASTNode> ASTFunctions::loadAllInDirectory(std::string path) {
     return nodes;
   }
 
-  for (auto const &dir_entry : std::filesystem::directory_iterator{path}) {
+  for (auto const &dir_entry : sortedDirectoryEntries(path)) {
     if (dir_entry.is_regular_file() &&
         std::filesystem::path(dir_entry).extension() == ".stride") {
       std::string stem = dir_entry.path().stem().string();
