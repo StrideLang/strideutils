@@ -1259,7 +1259,9 @@ bool ASTValidation::isValidStringProperty(std::shared_ptr<DeclarationNode> decl,
     return true;
   } else if (!node || node->getNodeType() != AST::String) {
     if (verbose) {
-      LOG_ERROR() << "Failed " << propertyName << std::endl;
+      LOG_ERROR() << decl->getFilename() << ":" << decl->getLine() << ": "
+                  << decl->getName() << "." << propertyName
+                  << " must be a string" << std::endl;
     }
     return false;
   }
@@ -1274,7 +1276,9 @@ bool ASTValidation::isValidSwitchProperty(std::shared_ptr<DeclarationNode> decl,
     return true;
   } else if (!node || node->getNodeType() != AST::Switch) {
     if (verbose) {
-      LOG_ERROR() << "Failed " << propertyName << std::endl;
+      LOG_ERROR() << decl->getFilename() << ":" << decl->getLine() << ": "
+                  << decl->getName() << "." << propertyName
+                  << " must be a switch" << std::endl;
     }
     return false;
   }
@@ -1289,7 +1293,9 @@ bool ASTValidation::isValidIntProperty(std::shared_ptr<DeclarationNode> decl,
     return true;
   } else if (!node || node->getNodeType() != AST::Int) {
     if (verbose) {
-      LOG_ERROR() << "Failed " << propertyName << std::endl;
+      LOG_ERROR() << decl->getFilename() << ":" << decl->getLine() << ": "
+                  << decl->getName() << "." << propertyName
+                  << " must be an integer" << std::endl;
     }
     return false;
   }
@@ -1304,7 +1310,9 @@ bool ASTValidation::isValidRealProperty(std::shared_ptr<DeclarationNode> decl,
     return true;
   } else if (!node || node->getNodeType() != AST::Real) {
     if (verbose) {
-      LOG_ERROR() << "Failed " << propertyName << std::endl;
+      LOG_ERROR() << decl->getFilename() << ":" << decl->getLine() << ": "
+                  << decl->getName() << "." << propertyName
+                  << " must be a real" << std::endl;
     }
     return false;
   }
@@ -1317,7 +1325,9 @@ bool ASTValidation::isValidNumberProperty(std::shared_ptr<DeclarationNode> decl,
   auto isNumber = isValidIntProperty(decl, propertyName, optional, false) ||
                   isValidRealProperty(decl, propertyName, optional, false);
   if (verbose && !isNumber) {
-    LOG_ERROR() << "Failed " << propertyName << std::endl;
+    LOG_ERROR() << decl->getFilename() << ":" << decl->getLine() << ": "
+                  << decl->getName() << "." << propertyName
+                  << " must be a number" << std::endl;
   }
   return isNumber;
 }
@@ -1330,7 +1340,9 @@ bool ASTValidation::isValidEntityProperty(std::shared_ptr<DeclarationNode> decl,
     return true;
   } else if (!node || node->getNodeType() != AST::Entity) {
     if (verbose) {
-      LOG_ERROR() << "Failed " << propertyName << std::endl;
+      LOG_ERROR() << decl->getFilename() << ":" << decl->getLine() << ": "
+                  << decl->getName() << "." << propertyName
+                  << " must be a name" << std::endl;
     }
     return false;
   }
@@ -1345,7 +1357,9 @@ bool ASTValidation::isValidNoneProperty(std::shared_ptr<DeclarationNode> decl,
     return true;
   } else if (!node || node->getNodeType() != AST::None) {
     if (verbose) {
-      LOG_ERROR() << "Failed " << propertyName << std::endl;
+      LOG_ERROR() << decl->getFilename() << ":" << decl->getLine() << ": "
+                  << decl->getName() << "." << propertyName
+                  << " must be none" << std::endl;
     }
     return false;
   }
@@ -1360,7 +1374,9 @@ bool ASTValidation::isValidDeclarationProperty(
     return true;
   } else if (!node || node->getNodeType() != AST::Declaration) {
     if (verbose) {
-      LOG_ERROR() << "Failed " << propertyName << std::endl;
+      LOG_ERROR() << decl->getFilename() << ":" << decl->getLine() << ": "
+                  << decl->getName() << "." << propertyName
+                  << " must be a declaration" << std::endl;
     }
     return false;
   } /*else {
@@ -1402,7 +1418,9 @@ bool ASTValidation::isValidListProperty(
     return true;
   } else if (!node || node->getNodeType() != AST::List) {
     if (verbose) {
-      LOG_ERROR() << "Failed " << propertyName << std::endl;
+      LOG_ERROR() << decl->getFilename() << ":" << decl->getLine() << ": "
+                  << decl->getName() << "." << propertyName
+                  << " must be a list" << std::endl;
     }
     return false;
   }
@@ -1410,7 +1428,10 @@ bool ASTValidation::isValidListProperty(
     for (const auto &busName : node->getChildren()) {
       if (!validateElement(busName)) {
         if (verbose) {
-          LOG_ERROR() << "Failed " << propertyName << std::endl;
+          LOG_ERROR() << decl->getFilename() << ":" << decl->getLine() << ": "
+                    << decl->getName() << "." << propertyName
+                    << " has an invalid element: " << busName->toText()
+                    << std::endl;
         }
         return false;
       }
@@ -1783,7 +1804,10 @@ void ASTValidation::validateConstrainedInt(
   validateConstraintGuards(constrainDecl, errors);
   if (!checkNumericConstraints<IntValues>(constrainDecl, declaration, portName,
                                           portValue, errors)) {
-    LOG_ERROR() << "Failed constraint" << std::endl;
+    LOG_ERROR() << declaration->getName() << "." << portName
+                << " breaks constraint " << constrainDecl->getName() << ": "
+                << (portValue ? portValue->toText() : std::string("?"))
+                << std::endl;
   }
 }
 

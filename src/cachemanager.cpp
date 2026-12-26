@@ -91,8 +91,8 @@ CacheManager::CacheManager()
 void CacheManager::setEnabled(bool enabled) noexcept {
   std::lock_guard<std::mutex> lock(m_mutex);
   if (m_enabled != enabled) {
-    LOG_INFO() << "[CacheManager] Caching " << (enabled ? "ENABLED" : "DISABLED")
-               << std::endl;
+    LOG_DEBUG() << "[CacheManager] Caching " << (enabled ? "ENABLED" : "DISABLED")
+                << std::endl;
     m_enabled = enabled;
   }
 }

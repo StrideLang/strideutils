@@ -659,7 +659,8 @@ int ASTQuery::getArraySize(std::shared_ptr<ArrayNode> arrayNode,
       if (type == "_IntLiteral" || type == DataTypes::Int) {
         size += 1;
       } else {
-        LOG_ERROR() << "Error, expression does not resolve to int" << std::endl;
+        LOG_ERROR() << arrayNode->getName() << ": size "
+                    << expr->toText() << " is not an integer" << std::endl;
       }
       break;
     case AST::Entity:
@@ -950,7 +951,9 @@ ASTQuery::getInheritedTypes(std::shared_ptr<DeclarationNode> entityTypeDecl,
     } else if (inherits->getNodeType() == AST::None) {
       // No inherits property, do nothing
     } else {
-      LOG_INFO() << "Unexpected type for inherits property" << std::endl;
+      LOG_WARNING() << entityTypeDecl->getName()
+                    << ": inherits must name a type, not "
+                    << inherits->toText() << std::endl;
     }
   }
   return inheritedTypes;
@@ -1343,8 +1346,8 @@ ASTQuery::getModuleMainOutputPort(std::shared_ptr<DeclarationNode> moduleDecl) {
     } else if (ports->getNodeType() == AST::None) {
       // If port list is None, then ignore
     } else {
-      LOG_ERROR() << "ERROR! ports property must be a list or None!"
-                  << std::endl;
+      LOG_ERROR() << moduleDecl->getName()
+                << ": ports must be a list or none" << std::endl;
     }
   }
   return nullptr;
@@ -1366,8 +1369,8 @@ ASTQuery::getModuleMainInputPort(std::shared_ptr<DeclarationNode> moduleDecl) {
     } else if (ports->getNodeType() == AST::None) {
       // If port list is None, then ignore
     } else {
-      LOG_ERROR() << "ERROR! ports property must be a list or None!"
-                  << std::endl;
+      LOG_ERROR() << moduleDecl->getName()
+                << ": ports must be a list or none" << std::endl;
     }
   }
   return nullptr;
@@ -1392,8 +1395,8 @@ strd::ASTQuery::getModulePropertyOutputPorts(
     } else if (ports->getNodeType() == AST::None) {
       // If port list is None, then ignore
     } else {
-      LOG_ERROR() << "ERROR! ports property must be a list or None!"
-                  << std::endl;
+      LOG_ERROR() << moduleDecl->getName()
+                << ": ports must be a list or none" << std::endl;
     }
   }
   return portBlocks;
@@ -1418,8 +1421,8 @@ strd::ASTQuery::getModulePropertyInputPorts(
     } else if (ports->getNodeType() == AST::None) {
       // If port list is None, then ignore
     } else {
-      LOG_ERROR() << "ERROR! ports property must be a list or None!"
-                  << std::endl;
+      LOG_ERROR() << moduleDecl->getName()
+                << ": ports must be a list or none" << std::endl;
     }
   }
   return portBlocks;
@@ -1441,7 +1444,9 @@ ASTQuery::getModulePort(std::shared_ptr<DeclarationNode> moduleDecl,
             portBlock->getEntityType() == "propertyOutputPort") {
           return portBlock;
         } else {
-          LOG_ERROR() << "WARNING name found in getPort() but unexpected type"
+          LOG_WARNING() << moduleDecl->getName() << ": " << name
+                        << " is a " << portBlock->getEntityType()
+                        << ", not a port"
                       << std::endl;
         }
       }
@@ -1449,7 +1454,8 @@ ASTQuery::getModulePort(std::shared_ptr<DeclarationNode> moduleDecl,
   } else if (ports->getNodeType() == AST::None) {
     // If port list is None, then ignore
   } else {
-    LOG_ERROR() << "ERROR! ports property must be a list or None!" << std::endl;
+    LOG_ERROR() << moduleDecl->getName()
+                << ": ports must be a list or none" << std::endl;
   }
   return nullptr;
 }
