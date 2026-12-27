@@ -1080,6 +1080,46 @@ bool ASTQuery::isWriteableProperty(std::shared_ptr<DeclarationNode> decl,
   return true;
 }
 
+std::vector<std::shared_ptr<DeclarationNode>>
+ASTQuery::getScopeProviders(std::shared_ptr<DeclarationNode> decl,
+                            ScopeStack scope, ASTNode tree,
+                            std::string currentFramework,
+                            std::shared_ptr<DeclarationNode> typeDeclaration) {
+  std::vector<std::shared_ptr<DeclarationNode>> providers;
+  if (!decl) {
+    return providers;
+  }
+  if (!typeDeclaration) {
+    typeDeclaration = findTypeDeclaration(decl, scope, tree, currentFramework);
+  }
+  if (!typeDeclaration) {
+    return providers;
+  }
+  for (const auto &typeProperty :
+       getPortsForTypeEntity(typeDeclaration, scope, tree)) {
+    if (!typeProperty || typeProperty->getNodeType() != AST::Declaration) {
+      continue;
+    }
+    auto propertyDecl = std::static_pointer_cast<DeclarationNode>(typeProperty);
+    auto provides = propertyDecl->getPropertyValue("providesScope");
+    auto nameNode = propertyDecl->getPropertyValue("name");
+    if (!provides || provides->getNodeType() != AST::Switch ||
+        !std::static_pointer_cast<ValueNode>(provides)->getSwitchValue() ||
+        !nameNode || nameNode->getNodeType() != AST::String) {
+      continue;
+    }
+    auto value = decl->getPropertyValue(
+        std::static_pointer_cast<ValueNode>(nameNode)->getStringValue());
+    if (!value || value->getNodeType() == AST::None) {
+      continue;
+    }
+    if (auto provider = findDeclarationForNode(value, scope, tree)) {
+      providers.push_back(provider);
+    }
+  }
+  return providers;
+}
+
 std::vector<ASTNode>
 ASTQuery::getPortsForTypeEntity(std::shared_ptr<DeclarationNode> entityDecl,
                                 ScopeStack scope, ASTNode tree) {

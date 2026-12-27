@@ -186,6 +186,15 @@ public:
                                   const std::string &property, ScopeStack scope,
                                   ASTNode tree);
 
+  // The declarations named by `decl`'s properties that its type's schema
+  // marks `providesScope: on` (a functionTest's target). `decl`'s streams use
+  // their entities and ports by name, so they are part of its scope.
+  // `typeDeclaration` is `decl`'s type, if the caller has already found it.
+  static std::vector<std::shared_ptr<DeclarationNode>>
+  getScopeProviders(std::shared_ptr<DeclarationNode> decl, ScopeStack scope,
+                    ASTNode tree, std::string currentFramework = "",
+                    std::shared_ptr<DeclarationNode> typeDeclaration = nullptr);
+
   static std::vector<ASTNode>
   getValidTypesForPort(std::shared_ptr<DeclarationNode> typeDeclaration,
                        std::string portName, ScopeStack scope, ASTNode tree);

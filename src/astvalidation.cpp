@@ -1723,28 +1723,8 @@ void ASTValidation::validateTypesForDeclaration(
       check.checkNotReadOnly(port, typeProperties);
       check.checkPort(port);
     }
-    for (const auto &typeProperty : typeProperties) {
-      if (!typeProperty || typeProperty->getNodeType() != AST::Declaration) {
-        continue;
-      }
-      auto propertyDecl = std::static_pointer_cast<DeclarationNode>(typeProperty);
-      auto provides = propertyDecl->getPropertyValue("providesScope");
-      auto nameNode = propertyDecl->getPropertyValue("name");
-      if (!provides || provides->getNodeType() != AST::Switch ||
-          !std::static_pointer_cast<ValueNode>(provides)->getSwitchValue() ||
-          !nameNode || nameNode->getNodeType() != AST::String) {
-        continue;
-      }
-      auto value = decl->getPropertyValue(
-          std::static_pointer_cast<ValueNode>(nameNode)->getStringValue());
-      if (!value || value->getNodeType() == AST::None) {
-        continue;
-      }
-      if (auto provider =
-              ASTQuery::findDeclarationForNode(value, scopeStack, tree)) {
-        scopeProviders.push_back(provider);
-      }
-    }
+    scopeProviders = ASTQuery::getScopeProviders(decl, scopeStack, tree,
+                                                 frameworkName, declaration);
   }
   for (const auto &provider : scopeProviders) {
     scopeStack.push_back({provider, ASTQuery::getModuleEntities(provider)});
