@@ -157,17 +157,13 @@ findScopedDeclaration(const std::string &name, bool qualified,
   return decl;
 }
 
-// The declaration a name refers to, looked up from the parent namespace.
+// The declaration an alias stands for (`alias PlatformLoopDomain { entity:
+// STM32LoopDomain }`), following aliases of aliases. Any other declaration,
+// or an alias of a value rather than of an entity, is returned as it is.
 std::shared_ptr<DeclarationNode>
-findReferencedDecl(const ASTNode &node, const ScopeStack &scopeStack,
-                   ASTNode tree, const std::vector<std::string> &parentNamespace,
-                   const std::string &framework) {
-  std::vector<std::string> namespaces = node->getNamespaceList();
-  namespaces.insert(namespaces.begin(), parentNamespace.begin(),
-                    parentNamespace.end());
-  auto decl = findScopedDeclaration(
-      ASTQuery::getNodeName(node), !node->getNamespaceList().empty(),
-      scopeStack, tree, namespaces, framework);
+followAliases(std::shared_ptr<DeclarationNode> decl,
+              const ScopeStack &scopeStack, ASTNode tree,
+              const std::string &framework) {
   std::set<const void *> visited;
   while (decl && decl->getEntityType() == "alias" &&
          visited.insert(decl.get()).second) {
@@ -185,6 +181,20 @@ findReferencedDecl(const ASTNode &node, const ScopeStack &scopeStack,
     decl = next;
   }
   return decl;
+}
+
+// The declaration a name refers to, looked up from the parent namespace.
+std::shared_ptr<DeclarationNode>
+findReferencedDecl(const ASTNode &node, const ScopeStack &scopeStack,
+                   ASTNode tree, const std::vector<std::string> &parentNamespace,
+                   const std::string &framework) {
+  std::vector<std::string> namespaces = node->getNamespaceList();
+  namespaces.insert(namespaces.begin(), parentNamespace.begin(),
+                    parentNamespace.end());
+  auto decl = findScopedDeclaration(
+      ASTQuery::getNodeName(node), !node->getNamespaceList().empty(),
+      scopeStack, tree, namespaces, framework);
+  return followAliases(decl, scopeStack, tree, framework);
 }
 
 // The type a declaration is an instance of; a type is its own type.
@@ -1138,10 +1148,12 @@ void ASTValidation::validateTypes(ASTNode node, std::vector<LangError> &errors,
     std::vector<std::string> namespaces = memberAccess->getNamespaceList();
     namespaces.insert(namespaces.begin(), parentNamespace.begin(),
                       parentNamespace.end());
-    return findScopedDeclaration(memberAccess->getEntity(),
-                                 !memberAccess->getNamespaceList().empty(),
-                                 scopeStack, tree, namespaces,
-                                 currentFramework);
+    // Through an alias, the members are the aliased entity's
+    return followAliases(
+        findScopedDeclaration(memberAccess->getEntity(),
+                              !memberAccess->getNamespaceList().empty(),
+                              scopeStack, tree, namespaces, currentFramework),
+        scopeStack, tree, currentFramework);
   };
   // Stream writes are only allowed to writeable properties
   auto checkMemberWrite = [&](const ASTNode &dest) {
@@ -2632,9 +2644,12 @@ ASTValidation::MemberAccessTypes ASTValidation::resolveMemberAccess(
     std::vector<std::string> namespaces = access->getNamespaceList();
     namespaces.insert(namespaces.begin(), parentNamespace.begin(),
                       parentNamespace.end());
-    auto decl = findScopedDeclaration(
-        access->getEntity(), !access->getNamespaceList().empty(), scopeStack,
-        tree, namespaces, currentFramework);
+    // Through an alias, the members are the aliased entity's
+    auto decl = followAliases(
+        findScopedDeclaration(access->getEntity(),
+                              !access->getNamespaceList().empty(), scopeStack,
+                              tree, namespaces, currentFramework),
+        scopeStack, tree, currentFramework);
     if (!decl) {
       return MemberAccessTypes();
     }

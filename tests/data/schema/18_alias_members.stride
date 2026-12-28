@@ -1,0 +1,39 @@
+type _TestDomain {
+    typeName: "testDomain"
+    properties: [
+        typeProperty {
+            name: "status"
+            allowedTypes: _IntLiteral
+            default: 0
+            required: off
+            public: on
+            writeable: off
+        },
+        typeProperty {
+            name: "secret"
+            allowedTypes: _IntLiteral
+            default: 0
+            required: off
+            public: off
+            writeable: off
+        }
+    ]
+}
+
+testDomain HardwareLoop {}
+
+# Another name for HardwareLoop, as frameworks name their standard domains
+alias PortableLoop { entity: HardwareLoop }
+alias PortableLoopAgain { entity: PortableLoop }
+
+signal Bits { default: 0 }
+
+# Valid: members are the aliased entity's, through aliases of aliases too
+PortableLoop.status >> Bits;
+PortableLoopAgain.status >> Bits;
+
+# Error 1: the aliased entity has no such member (InvalidPort)
+PortableLoop.missing >> Bits;
+
+# Error 2: the aliased entity's member is private (PrivatePort)
+PortableLoop.secret >> Bits;

@@ -492,6 +492,27 @@ TEST(Schema, PureDataSelfContainedWithoutPreprocess) {
   EXPECT_EQ(errors[1].type, LangError::ConstraintFail);
 }
 
+TEST(Schema, MembersThroughAliasesAreTheAliasedEntitys) {
+  // `alias PlatformLoopDomain { entity: STM32LoopDomain }`:
+  // PlatformLoopDomain.status is STM32LoopDomain's status, not a member of
+  // the alias.
+  ASTNode tree =
+      AST::parseFile(TESTS_SOURCE_DIR "schema/18_alias_members.stride");
+  ASSERT_TRUE(tree != nullptr);
+  ASTFunctions::preprocess(tree);
+  std::vector<LangError> errors;
+  ASTValidation::validateTypes(tree, errors, {}, tree);
+
+  ASSERT_EQ(errors.size(), 2u);
+  EXPECT_EQ(errors[0].type, LangError::InvalidPort);
+  EXPECT_EQ(errors[0].lineNumber, 36);
+  ASSERT_GE(errors[0].errorTokens.size(), 2u);
+  EXPECT_EQ(errors[0].errorTokens[0], "testDomain");
+  EXPECT_EQ(errors[0].errorTokens[1], "missing");
+  EXPECT_EQ(errors[1].type, LangError::PrivatePort);
+  EXPECT_EQ(errors[1].lineNumber, 39);
+}
+
 TEST(Schema, NamesInFrameworkCodeValidatedAlike) {
   // Gain and Table belong to framework Fw. From code in Fw, an entity, an
   // array element and a call all find them the same way.
