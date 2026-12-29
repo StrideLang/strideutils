@@ -91,11 +91,11 @@ public:
 
   static std::shared_ptr<DeclarationNode>
   findTypeDeclaration(std::shared_ptr<DeclarationNode> entityDecl,
-                      ScopeStack scope, ASTNode tree,
+                      const ScopeStack &scope, ASTNode tree,
                       std::string currentFramework = "");
 
   static std::shared_ptr<DeclarationNode>
-  findTypeDeclarationByName(std::string typeName, ScopeStack scope,
+  findTypeDeclarationByName(std::string typeName, const ScopeStack &scope,
                             ASTNode tree,
                             std::vector<std::string> namespaces = {},
                             std::string currentFramework = "");
@@ -131,7 +131,7 @@ public:
                          ASTNode tree);
 
   static int getArraySize(std::shared_ptr<ArrayNode> arrayNode,
-                          ScopeStack scope, ASTNode tree,
+                          const ScopeStack &scope, ASTNode tree,
                           std::vector<LangError> *errors = nullptr);
 
   // Number of values in the generator range start..step..end, as the code
@@ -140,16 +140,16 @@ public:
   static int64_t generatorRangeSize(int64_t start, int64_t end, int64_t step);
 
   static int getEntityDeclaredSize(std::shared_ptr<DeclarationNode> entityDecl,
-                                   ScopeStack scope, ASTNode tree,
+                                   const ScopeStack &scope, ASTNode tree,
                                    std::vector<LangError> *errors = nullptr);
 
   static std::shared_ptr<DeclarationNode> synthesizeArrayDeclarationElement(
       std::shared_ptr<DeclarationNode> arrayDeclaration, uint64_t index,
-      ScopeStack scope, ASTNode tree);
+      const ScopeStack &scope, ASTNode tree);
 
   static int
   getLargestPropertySize(std::vector<std::shared_ptr<PropertyNode>> &properties,
-                         ScopeStack scope, ASTNode tree,
+                         const ScopeStack &scope, ASTNode tree,
                          std::vector<LangError> *errors = nullptr);
   // Inheritance information
   static std::vector<std::shared_ptr<DeclarationNode>>
@@ -158,32 +158,32 @@ public:
 
   static std::vector<ASTNode>
   getInheritedPorts(std::shared_ptr<DeclarationNode> entityDecl,
-                    ScopeStack scope, ASTNode tree);
+                    const ScopeStack &scope, ASTNode tree);
 
   // Whether a type declaration is marked final (`final: on`)
   static bool isFinalType(std::shared_ptr<DeclarationNode> typeDecl);
 
   // Type information
   static std::vector<ASTNode>
-  getPortsForType(std::string typeName, ScopeStack scope, ASTNode tree,
+  getPortsForType(std::string typeName, const ScopeStack &scope, ASTNode tree,
                   std::vector<std::string> namespaces = {},
                   std::string framework = "");
 
   static std::vector<ASTNode>
   getPortsForTypeEntity(std::shared_ptr<DeclarationNode> entityDecl,
-                        ScopeStack scope, ASTNode tree);
+                        const ScopeStack &scope, ASTNode tree);
 
   // Whether `decl.property` may be read from outside the declaration. A
   // typeProperty is public unless its schema sets `public: off`. Properties
   // the schema does not declare count as public.
   static bool isPublicProperty(std::shared_ptr<DeclarationNode> decl,
-                               const std::string &property, ScopeStack scope,
+                               const std::string &property, const ScopeStack &scope,
                                ASTNode tree);
 
   // Whether `decl.property` may be written. A typeProperty is writeable unless
   // its schema sets `writeable: off`.
   static bool isWriteableProperty(std::shared_ptr<DeclarationNode> decl,
-                                  const std::string &property, ScopeStack scope,
+                                  const std::string &property, const ScopeStack &scope,
                                   ASTNode tree);
 
   // The declarations named by `decl`'s properties that its type's schema
@@ -191,13 +191,13 @@ public:
   // their entities and ports by name, so they are part of its scope.
   // `typeDeclaration` is `decl`'s type, if the caller has already found it.
   static std::vector<std::shared_ptr<DeclarationNode>>
-  getScopeProviders(std::shared_ptr<DeclarationNode> decl, ScopeStack scope,
+  getScopeProviders(std::shared_ptr<DeclarationNode> decl, const ScopeStack &scope,
                     ASTNode tree, std::string currentFramework = "",
                     std::shared_ptr<DeclarationNode> typeDeclaration = nullptr);
 
   static std::vector<ASTNode>
   getValidTypesForPort(std::shared_ptr<DeclarationNode> typeDeclaration,
-                       std::string portName, ScopeStack scope, ASTNode tree);
+                       std::string portName, const ScopeStack &scope, ASTNode tree);
 
   // Module Query
   static std::vector<ASTNode>

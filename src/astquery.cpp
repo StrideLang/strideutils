@@ -13,10 +13,95 @@
 #include <iterator>
 #include <sstream>
 #include <functional>
+#include <unordered_map>
 
 using namespace strd;
 
 namespace {
+// A tree's declarations by name, as positions in its children in source order.
+// Lookups still check every candidate as before; the index only skips the
+// declarations that cannot match. It is rebuilt when the tree's children
+// change (AST::getChildrenVersion). Names and typeName properties are set
+// when a declaration is made and never change.
+struct TreeIndex {
+  std::weak_ptr<AST> owner;
+  uint64_t version = 0;
+  size_t size = 0;
+  // By getName()
+  std::unordered_map<std::string, std::vector<uint32_t>> byName;
+  // By getName() and by a String typeName property: what
+  // findTypeDeclarationByName can match
+  std::unordered_map<std::string, std::vector<uint32_t>> byTypeName;
+};
+
+const std::vector<uint32_t> &noCandidates() {
+  static const std::vector<uint32_t> none;
+  return none;
+}
+
+const TreeIndex &treeIndex(const ASTNode &tree) {
+  // One set of indexes per thread: queries never share one across threads
+  thread_local std::unordered_map<const AST *, TreeIndex> indexes;
+  const auto &children = tree->getChildren();
+  auto found = indexes.find(tree.get());
+  if (found != indexes.end()) {
+    const TreeIndex &index = found->second;
+    bool sameTree = !index.owner.expired() && !index.owner.owner_before(tree) &&
+                    !tree.owner_before(index.owner);
+    if (sameTree && index.version == tree->getChildrenVersion() &&
+        index.size == children.size()) {
+      return index;
+    }
+  }
+  if (indexes.size() > 64) {
+    for (auto it = indexes.begin(); it != indexes.end();) {
+      it = it->second.owner.expired() ? indexes.erase(it) : std::next(it);
+    }
+  }
+  TreeIndex &index = indexes[tree.get()];
+  index = TreeIndex();
+  index.owner = tree;
+  index.version = tree->getChildrenVersion();
+  index.size = children.size();
+  for (uint32_t i = 0; i < children.size(); i++) {
+    const ASTNode &node = children[i];
+    if (!node || (node->getNodeType() != AST::Declaration &&
+                  node->getNodeType() != AST::ArrayDeclaration)) {
+      continue;
+    }
+    auto decl = std::static_pointer_cast<DeclarationNode>(node);
+    std::string name = decl->getName();
+    index.byName[name].push_back(i);
+    index.byTypeName[name].push_back(i);
+    ASTNode typeName = decl->getPropertyValue("typeName");
+    if (typeName && typeName->getNodeType() == AST::String) {
+      const std::string &value =
+          std::static_pointer_cast<ValueNode>(typeName)->getStringValue();
+      if (value != name) {
+        index.byTypeName[value].push_back(i);
+      }
+    }
+  }
+  return index;
+}
+
+// Positions of the declarations in tree named `name` (without any @tag)
+const std::vector<uint32_t> &declarationsNamed(const ASTNode &tree,
+                                               const std::string &name) {
+  const TreeIndex &index = treeIndex(tree);
+  auto it = index.byName.find(name.substr(0, name.find('@')));
+  return it == index.byName.end() ? noCandidates() : it->second;
+}
+
+// Positions of the declarations in tree that findTypeDeclarationByName could
+// match for typeName
+const std::vector<uint32_t> &typeDeclarationsNamed(const ASTNode &tree,
+                                                   const std::string &typeName) {
+  const TreeIndex &index = treeIndex(tree);
+  auto it = index.byTypeName.find(typeName);
+  return it == index.byTypeName.end() ? noCandidates() : it->second;
+}
+
 bool declMatchesNameAndAt(const std::string &objectName,
                           const std::shared_ptr<DeclarationNode> &decl,
                           bool matchAnyAtIfUnspecified = false) {
@@ -416,11 +501,9 @@ std::vector<std::shared_ptr<DeclarationNode>> ASTQuery::findAllDeclarations(
     }
   }
   if (tree) {
-    for (const ASTNode &node : tree->getChildren()) {
-      if (!isDeclaration(node)) {
-        continue;
-      }
-      auto decl = std::static_pointer_cast<DeclarationNode>(node);
+    const auto &children = tree->getChildren();
+    for (uint32_t i : declarationsNamed(tree, objectName)) {
+      auto decl = std::static_pointer_cast<DeclarationNode>(children[i]);
       if (declMatchesNameAndAt(objectName, decl, true) &&
           ASTQuery::namespaceMatch(scopesList, decl, currentFramework)) {
         add(decl);
@@ -432,7 +515,7 @@ std::vector<std::shared_ptr<DeclarationNode>> ASTQuery::findAllDeclarations(
 
 std::shared_ptr<DeclarationNode>
 ASTQuery::findTypeDeclaration(std::shared_ptr<DeclarationNode> entityDecl,
-                              ScopeStack scope, ASTNode tree,
+                              const ScopeStack &scope, ASTNode tree,
                               std::string currentFramework) {
   if (!entityDecl) {
     return nullptr;
@@ -443,7 +526,7 @@ ASTQuery::findTypeDeclaration(std::shared_ptr<DeclarationNode> entityDecl,
 }
 
 std::shared_ptr<DeclarationNode> ASTQuery::findTypeDeclarationByName(
-    std::string typeName, ScopeStack scope, ASTNode tree,
+    std::string typeName, const ScopeStack &scope, ASTNode tree,
     std::vector<std::string> namespaces, std::string currentFramework) {
   std::vector<std::string> scopesList = namespaces;
   typeName = splitQualifiedName(typeName, scopesList);
@@ -477,11 +560,10 @@ std::shared_ptr<DeclarationNode> ASTQuery::findTypeDeclarationByName(
   };
   // The tree first, then the scopes from the outermost
   if (tree) {
-    for (const ASTNode &node : tree->getChildren()) {
-      if (isDeclaration(node)) {
-        if (auto decl = getDecl(node, typeName, namespaces)) {
-          return decl;
-        }
+    const auto &children = tree->getChildren();
+    for (uint32_t i : typeDeclarationsNamed(tree, typeName)) {
+      if (auto decl = getDecl(children[i], typeName, namespaces)) {
+        return decl;
       }
     }
   }
@@ -624,7 +706,7 @@ int ASTQuery::getNodeSize(ASTNode node, const ScopeStack &scopeStack,
 }
 
 int ASTQuery::getArraySize(std::shared_ptr<ArrayNode> arrayNode,
-                           ScopeStack scope, ASTNode tree,
+                           const ScopeStack &scope, ASTNode tree,
                            std::vector<LangError> *errors) {
   std::shared_ptr<ListNode> indexList = arrayNode->index();
   int size = 0;
@@ -698,7 +780,7 @@ int64_t ASTQuery::generatorRangeSize(int64_t start, int64_t end,
 }
 
 int ASTQuery::getEntityDeclaredSize(std::shared_ptr<DeclarationNode> entityDecl,
-                                    ScopeStack scope, ASTNode tree,
+                                    const ScopeStack &scope, ASTNode tree,
                                     std::vector<LangError> *errors) {
   if (entityDecl->getNodeType() == AST::Declaration) {
     if (isGenerator(entityDecl)) {
@@ -835,7 +917,7 @@ int ASTQuery::getEntityDeclaredSize(std::shared_ptr<DeclarationNode> entityDecl,
 
 std::shared_ptr<DeclarationNode> ASTQuery::synthesizeArrayDeclarationElement(
     std::shared_ptr<DeclarationNode> arrayDeclaration, uint64_t index,
-    ScopeStack scope, ASTNode tree) {
+    const ScopeStack &scope, ASTNode tree) {
   if (arrayDeclaration->getNodeType() != AST::ArrayDeclaration) {
     return nullptr;
   }
@@ -865,7 +947,7 @@ std::shared_ptr<DeclarationNode> ASTQuery::synthesizeArrayDeclarationElement(
 }
 
 int ASTQuery::getLargestPropertySize(
-    std::vector<std::shared_ptr<PropertyNode>> &properties, ScopeStack scope,
+    std::vector<std::shared_ptr<PropertyNode>> &properties, const ScopeStack &scope,
     ASTNode tree, std::vector<LangError> *errors) {
   int maxSize = 1;
   for (const auto &property : properties) {
@@ -972,7 +1054,7 @@ bool ASTQuery::isFinalType(std::shared_ptr<DeclarationNode> typeDecl) {
 
 std::vector<ASTNode>
 ASTQuery::getInheritedPorts(std::shared_ptr<DeclarationNode> entityDecl,
-                            ScopeStack scope, ASTNode tree) {
+                            const ScopeStack &scope, ASTNode tree) {
   std::vector<ASTNode> inheritedProperties;
   auto inheritedTypes = ASTQuery::getInheritedTypes(entityDecl, scope, tree);
   //  std::vector<std::string> inheritedName;
@@ -994,7 +1076,7 @@ ASTQuery::getInheritedPorts(std::shared_ptr<DeclarationNode> entityDecl,
 }
 
 std::vector<ASTNode>
-ASTQuery::getPortsForType(std::string typeName, ScopeStack scope, ASTNode tree,
+ASTQuery::getPortsForType(std::string typeName, const ScopeStack &scope, ASTNode tree,
                           std::vector<std::string> namespaces,
                           std::string framework) {
   std::vector<ASTNode> portList;
@@ -1031,7 +1113,7 @@ ASTQuery::getPortsForType(std::string typeName, ScopeStack scope, ASTNode tree,
 }
 
 bool ASTQuery::isPublicProperty(std::shared_ptr<DeclarationNode> decl,
-                                const std::string &property, ScopeStack scope,
+                                const std::string &property, const ScopeStack &scope,
                                 ASTNode tree) {
   if (!decl) {
     return true;
@@ -1056,7 +1138,7 @@ bool ASTQuery::isPublicProperty(std::shared_ptr<DeclarationNode> decl,
 }
 
 bool ASTQuery::isWriteableProperty(std::shared_ptr<DeclarationNode> decl,
-                                   const std::string &property, ScopeStack scope,
+                                   const std::string &property, const ScopeStack &scope,
                                    ASTNode tree) {
   if (!decl) {
     return true;
@@ -1082,7 +1164,7 @@ bool ASTQuery::isWriteableProperty(std::shared_ptr<DeclarationNode> decl,
 
 std::vector<std::shared_ptr<DeclarationNode>>
 ASTQuery::getScopeProviders(std::shared_ptr<DeclarationNode> decl,
-                            ScopeStack scope, ASTNode tree,
+                            const ScopeStack &scope, ASTNode tree,
                             std::string currentFramework,
                             std::shared_ptr<DeclarationNode> typeDeclaration) {
   std::vector<std::shared_ptr<DeclarationNode>> providers;
@@ -1122,7 +1204,7 @@ ASTQuery::getScopeProviders(std::shared_ptr<DeclarationNode> decl,
 
 std::vector<ASTNode>
 ASTQuery::getPortsForTypeEntity(std::shared_ptr<DeclarationNode> entityDecl,
-                                ScopeStack scope, ASTNode tree) {
+                                const ScopeStack &scope, ASTNode tree) {
   ASTNode portsValue = entityDecl->getPropertyValue("properties");
   std::vector<ASTNode> outList;
   if (portsValue && portsValue->getNodeType() != AST::None) {
@@ -1140,7 +1222,7 @@ ASTQuery::getPortsForTypeEntity(std::shared_ptr<DeclarationNode> entityDecl,
 
 std::vector<ASTNode>
 ASTQuery::getValidTypesForPort(std::shared_ptr<DeclarationNode> typeDeclaration,
-                               std::string portName, ScopeStack scope,
+                               std::string portName, const ScopeStack &scope,
                                ASTNode tree) {
   std::vector<ASTNode> validTypes;
   auto portList = ASTQuery::getPortsForTypeEntity(typeDeclaration, scope, tree);
@@ -2167,7 +2249,9 @@ std::shared_ptr<DeclarationNode> ASTQuery::findDeclarationByName(
       }
     }
     if (tree) {
-      for (const ASTNode &node : tree->getChildren()) {
+      const auto &children = tree->getChildren();
+      for (uint32_t i : declarationsNamed(tree, objectName)) {
+        const ASTNode &node = children[i];
         if (matches(node) &&
             (framework.empty() || frameworkOf(node) == framework)) {
           return std::static_pointer_cast<DeclarationNode>(node);
