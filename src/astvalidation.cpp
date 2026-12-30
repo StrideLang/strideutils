@@ -2470,6 +2470,16 @@ bool ASTValidation::matchesAllowedType(
       return true;
     }
   }
+  // The same for a name of such a constant that was not folded (a switch)
+  if (element->getNodeType() == AST::Entity) {
+    if (auto decl = findReferencedDecl(element, scopeStack, tree,
+                                       parentNamespace, currentFramework)) {
+      if (auto original = decl->getCompilerProperty("resourceConfiguration");
+          original && matches(original)) {
+        return true;
+      }
+    }
+  }
 
   // 1. Wildcards: _Any matches any single value; _Entity any declared entity
   // that holds a value (single or bundle)
