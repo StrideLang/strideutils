@@ -1731,8 +1731,20 @@ void ASTValidation::validateTypesForDeclaration(
     }
     PortCheck check{decl,       declaration, blockType,       scopeStack,
                     tree,       currentFramework, errors};
+    // openProperties: on lets a declaration have properties its type does
+    // not list; whoever reads the declaration checks those itself
+    auto open = declaration->getPropertyValue("openProperties");
+    const bool openProperties =
+        open && open->getNodeType() == AST::Switch &&
+        std::static_pointer_cast<ValueNode>(open)->getSwitchValue();
     for (const auto &port : decl->getProperties()) {
       check.checkNotReadOnly(port, typeProperties);
+      if (openProperties &&
+          ASTQuery::getValidTypesForPort(declaration, port->getName(),
+                                         scopeStack, tree)
+              .empty()) {
+        continue;
+      }
       check.checkPort(port);
     }
     scopeProviders = ASTQuery::getScopeProviders(decl, scopeStack, tree,
