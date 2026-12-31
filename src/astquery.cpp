@@ -3289,7 +3289,19 @@ ASTQuery::getUsedMemberAccesses(const std::shared_ptr<DeclarationNode> &funcDecl
     for (const auto &node : blocksNode->getChildren()) {
       if (node && node->getNodeType() == AST::Declaration) {
         auto decl = std::static_pointer_cast<DeclarationNode>(node);
+        // OwnPort.rate in a nested callable is about its own port, not one of
+        // this callable
+        auto ports = decl->getPropertyValue("ports");
         for (const auto &access : getUsedMemberAccesses(decl)) {
+          const auto isOwnPort = [&](const ASTNode &port) {
+            return port && getNodeName(port) == access->getEntity();
+          };
+          if (ports && ports->getNodeType() == AST::List) {
+            const auto &children = ports->getChildren();
+            if (std::any_of(children.begin(), children.end(), isOwnPort)) {
+              continue;
+            }
+          }
           addUniqueAccess(access);
         }
       }
