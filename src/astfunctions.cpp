@@ -726,6 +726,103 @@ bool ASTFunctions::preprocess(ASTNode tree, ScopeStack *platformScope,
   return ok;
 }
 
+void ASTFunctions::markDomains(
+    const ASTNode &tree,
+    const std::map<std::string, std::vector<ASTNode>> &importTrees) {
+  if (!tree) {
+    return;
+  }
+  auto forEachDeclaration =
+      [&](const std::function<void(const std::shared_ptr<DeclarationNode> &,
+                                   bool imported)> &visit) {
+        auto visitNodes = [&](const std::vector<ASTNode> &nodes,
+                              bool imported) {
+          for (const auto &node : nodes) {
+            if (node && node->getNodeType() == AST::Declaration) {
+              visit(std::static_pointer_cast<DeclarationNode>(node), imported);
+            }
+          }
+        };
+        visitNodes(tree->getChildren(), false);
+        for (const auto &import : importTrees) {
+          visitNodes(import.second, true);
+        }
+      };
+
+  // The types by their declaration's name, which inherits: uses
+  struct Type {
+    std::string typeName;
+    std::vector<std::string> inherits;
+  };
+  std::map<std::string, Type> types;
+  forEachDeclaration([&](const std::shared_ptr<DeclarationNode> &decl, bool) {
+    if (decl->getEntityType() != "type") {
+      return;
+    }
+    auto typeName = decl->getPropertyValue("typeName");
+    if (!typeName || typeName->getNodeType() != AST::String) {
+      return;
+    }
+    Type type;
+    type.typeName =
+        std::static_pointer_cast<ValueNode>(typeName)->getStringValue();
+    if (auto inherits = decl->getPropertyValue("inherits")) {
+      if (inherits->getNodeType() == AST::List) {
+        for (const auto &parent : inherits->getChildren()) {
+          type.inherits.push_back(ASTQuery::getNodeName(parent));
+        }
+      } else {
+        type.inherits.push_back(ASTQuery::getNodeName(inherits));
+      }
+    }
+    types.emplace(decl->getName(), std::move(type));
+  });
+  std::set<std::string> domainTypes;     // by declaration name
+  std::set<std::string> domainTypeNames; // as declarations use them
+  for (const auto &[name, type] : types) {
+    if (type.typeName == "_domainDefinition") {
+      domainTypes.insert(name);
+      domainTypeNames.insert(type.typeName);
+    }
+  }
+  for (bool changed = true; changed;) {
+    changed = false;
+    for (const auto &[name, type] : types) {
+      if (domainTypes.count(name)) {
+        continue;
+      }
+      for (const auto &parent : type.inherits) {
+        if (domainTypes.count(parent)) {
+          domainTypes.insert(name);
+          domainTypeNames.insert(type.typeName);
+          changed = true;
+          break;
+        }
+      }
+    }
+  }
+
+  std::string rootDomain;
+  forEachDeclaration([&](const std::shared_ptr<DeclarationNode> &decl,
+                         bool imported) {
+    if (domainTypeNames.count(decl->getEntityType())) {
+      decl->setCompilerProperty(
+          "isDomain", std::make_shared<ValueNode>(true, __FILE__, __LINE__));
+    }
+    if (rootDomain.empty() && imported && ASTQuery::isOneShotDomain(decl)) {
+      auto parent = decl->getPropertyValue("parentDomain");
+      if (!parent || parent->getNodeType() == AST::None) {
+        rootDomain = decl->getName();
+      }
+    }
+  });
+  if (!rootDomain.empty()) {
+    tree->setCompilerProperty(
+        "rootDomain",
+        std::make_shared<ValueNode>(rootDomain, __FILE__, __LINE__));
+  }
+}
+
 bool ASTFunctions::resolveInheritance(ASTNode tree) {
   bool ok = true;
   for (const auto &node : tree->getChildren()) {

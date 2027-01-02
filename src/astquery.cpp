@@ -2924,11 +2924,9 @@ ASTQuery::findDomainDeclaration(const std::string &domainName,
       continue;
     }
     auto decl = std::static_pointer_cast<DeclarationNode>(node);
-    if (decl->getEntityType() != "_domainDefinition" &&
-        decl->getEntityType() != "gameDefinition") {
-      continue;
-    }
-    if (decl->getName() != targetName) {
+    // The name first: this runs on every call into a program, and isDomain
+    // has to look through each declaration's properties
+    if (decl->getName() != targetName || !ASTQuery::isDomain(decl)) {
       continue;
     }
     auto domainDeclFramework = decl->getCompilerProperty("framework");
@@ -2973,8 +2971,7 @@ std::string formatDomainIdFromDecl(
     return {};
   }
   std::string name;
-  if (domainDeclaration->getEntityType() == "_domainDefinition" ||
-      domainDeclaration->getEntityType() == "gameDefinition") {
+  if (ASTQuery::isDomain(domainDeclaration)) {
     name = domainDeclaration->getName();
   } else if (domainDeclaration->getEntityType() == "PlatformDomain") {
     auto domainNameNode = domainDeclaration->getPropertyValue("value");
@@ -3090,11 +3087,36 @@ std::string ASTQuery::getCommonAncestorDomain(const std::string &domainId1,
   return {};
 }
 
+bool ASTQuery::isDomain(const std::shared_ptr<DeclarationNode> &decl) {
+  return decl && (decl->getEntityType() == "_domainDefinition" ||
+                  decl->getCompilerProperty("isDomain"));
+}
+
+bool ASTQuery::isOneShotDomain(const std::shared_ptr<DeclarationNode> &decl) {
+  if (!isDomain(decl)) {
+    return false;
+  }
+  auto rate = decl->getPropertyValue("rate");
+  return rate &&
+         (rate->getNodeType() == AST::Int ||
+          rate->getNodeType() == AST::Real) &&
+         std::static_pointer_cast<ValueNode>(rate)->toReal() < 0.0;
+}
+
+std::string ASTQuery::getRootDomainName(const ASTNode &tree) {
+  if (tree) {
+    if (auto name = tree->getCompilerProperty("rootDomain");
+        name && name->getNodeType() == AST::String) {
+      return std::static_pointer_cast<ValueNode>(name)->getStringValue();
+    }
+  }
+  return "RootDomain"; // a tree no framework was loaded for
+}
+
 double ASTQuery::getDomainDefaultRate(
     const std::shared_ptr<DeclarationNode> &domainDecl) {
   if (!domainDecl ||
-      (domainDecl->getEntityType() != "_domainDefinition" &&
-       domainDecl->getEntityType() != "gameDefinition")) {
+      (!ASTQuery::isDomain(domainDecl))) {
     return -1.0;
   }
   auto ratePort = domainDecl->getPropertyValue("rate");
@@ -3126,11 +3148,7 @@ std::string ASTQuery::getFrameworkForDomain(std::string domainName,
       continue;
     }
     auto decl = std::static_pointer_cast<DeclarationNode>(node);
-    if (decl->getEntityType() != "_domainDefinition" &&
-        decl->getEntityType() != "gameDefinition") {
-      continue;
-    }
-    if (decl->getName() != domainName) {
+    if (decl->getName() != domainName || !ASTQuery::isDomain(decl)) {
       continue;
     }
     ASTNode frameworkNameValue = decl->getPropertyValue("framework");
@@ -3183,8 +3201,7 @@ ASTQuery::getDomainIOEntityDeclarations(const ASTNode &tree) {
       continue;
     }
     auto decl = std::static_pointer_cast<DeclarationNode>(node);
-    if (decl->getEntityType() != "_domainDefinition" &&
-        decl->getEntityType() != "gameDefinition") {
+    if (!ASTQuery::isDomain(decl)) {
       continue;
     }
     for (const char *portListName : {"inputs", "outputs"}) {

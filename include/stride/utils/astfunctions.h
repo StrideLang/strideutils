@@ -49,6 +49,12 @@ public:
              std::string strideroot = ASTFunctions::getDefaultStrideRoot());
 
   static bool resolveInheritance(ASTNode tree);
+  // Marks the domains of tree and of the imported trees for
+  // ASTQuery::isDomain, by their types' inheritance, and records the
+  // framework's root domain for ASTQuery::getRootDomainName
+  static void
+  markDomains(const ASTNode &tree,
+              const std::map<std::string, std::vector<ASTNode>> &importTrees);
   // Insert properties from inherited types if not present
   static bool
   resolveDeclarationInheritance(std::shared_ptr<DeclarationNode> decl,

@@ -323,6 +323,16 @@ public:
   static std::vector<ASTNode> getReferencedEntities(const ASTNode &node);
 
   // Pure AST domain, instance, port, and storage queries
+
+  // Whether decl is a domain: a _domainDefinition, or a declaration of a type
+  // that inherits _DomainDefinition (see ASTFunctions::markDomains)
+  static bool isDomain(const std::shared_ptr<DeclarationNode> &decl);
+  // Whether a domain runs once, when the program starts: its rate is negative
+  static bool isOneShotDomain(const std::shared_ptr<DeclarationNode> &decl);
+  // The domain that streams without one run in: the one-shot domain without a
+  // parent that the framework declares (see ASTFunctions::markDomains)
+  static std::string getRootDomainName(const ASTNode &tree);
+
   static std::shared_ptr<DeclarationNode>
   findDomainDeclaration(const std::string &domainName,
                         const std::string &framework, const ASTNode &tree);
